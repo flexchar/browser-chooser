@@ -95,6 +95,15 @@ swift scripts/set-default-html.swift --apply
 
 The first helper reads back both web handlers. The second sets Browser Chooser as the opener for local HTML files and reads back that association. Neither helper changes custom-scheme handlers.
 
+To start it quietly at login, so even the first link after a reboot is fast, load the included LaunchAgent. It runs the app with `--background`, which skips the manual URL window:
+
+```sh
+cp scripts/local.browser-chooser.plist ~/Library/LaunchAgents/
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.browser-chooser.plist
+```
+
+To undo it, run `launchctl bootout gui/$(id -u)/local.browser-chooser` and move the plist to the Trash.
+
 macOS may ask for **Files & Folders** access to read Chrome and Edge profile names. If the chooser can't read profiles, allow Browser Chooser in **System Settings > Privacy & Security > Files & Folders**, then fully quit and reopen it.
 
 This is a source-built personal project. I've tested profile discovery, URL validation, chooser selection, launch into installed profiles, and default web link routing locally. There are still rough edges, so feel free to poke around.

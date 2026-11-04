@@ -80,7 +80,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         if let url = URLRouter.validatedIncomingURL(from: CommandLine.arguments) {
             enqueue(url)
-        } else {
+        } else if !args.contains("--background") {  // The login agent starts it quietly to keep it warm.
             DispatchQueue.main.async { [weak self] in self?.presentEntryIfNeeded() }
         }
     }
