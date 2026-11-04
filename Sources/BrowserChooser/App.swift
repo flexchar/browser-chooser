@@ -7,7 +7,7 @@ struct BrowserChooserMain {
         let application = NSApplication.shared
         let delegate = AppDelegate()
         application.delegate = delegate
-        application.setActivationPolicy(.regular)
+        application.setActivationPolicy(.accessory)
         application.run()
         withExtendedLifetime(delegate) {}
     }
@@ -17,6 +17,7 @@ struct BrowserChooserMain {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     typealias ProfileSnapshot = (profiles: [BrowserProfile], issues: [String])
     typealias OpenBrowser = @MainActor (URL, BrowserProfile, @escaping @MainActor (Result<Void, Error>) -> Void) -> Void
+    typealias OpenNotion = @MainActor (URL, @escaping @MainActor (Result<Void, Error>) -> Void) -> Void
     private var pendingURLs = URLQueue()
     private var chooserController: ChooserWindowController?
     private var entryController: URLEntryWindowController?
@@ -25,23 +26,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let ruleStore: RoutingRuleStore
     private let profileProvider: (@MainActor () -> ProfileSnapshot)?
     private let browserOpener: OpenBrowser
+    private let notionOpener: OpenNotion
+    private let notionAvailable: @MainActor () -> Bool
     private let fallbackObserver: (@MainActor (URL, [String]) -> Void)?
     private var automaticURL: URL?
     private var deferredFailure: (url: URL, profiles: [BrowserProfile], issues: [String])?
     private var deferredManualError: Error?
+    private var focusHandedToBrowser = false
 
     init(ruleStore: RoutingRuleStore = RoutingRuleStore(),
          profileProvider: (@MainActor () -> ProfileSnapshot)? = nil,
          browserOpener: @escaping OpenBrowser = BrowserLauncher.open,
+         notionOpener: @escaping OpenNotion = NotionLauncher.open,
+         notionAvailable: @escaping @MainActor () -> Bool = NotionLauncher.isAvailable,
          fallbackObserver: (@MainActor (URL, [String]) -> Void)? = nil) {
         self.ruleStore = ruleStore
         self.profileProvider = profileProvider
         self.browserOpener = browserOpener
+        self.notionOpener = notionOpener
+        self.notionAvailable = notionAvailable
         self.fallbackObserver = fallbackObserver
         super.init()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // Stay warm between links. Without this, macOS quits a windowless app within seconds.
+        ProcessInfo.processInfo.disableAutomaticTermination("Waiting for the next link")
         installMenu()
         let args = CommandLine.arguments
         if args.contains("--settings") { showSettings(); return }
@@ -62,14 +72,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSApp.terminate(nil); return
         }
         if let index = args.firstIndex(of: "--explain-route"), args.count > index + 1 {
-            guard let url = URLRouter.validatedWebURL(from: ["BrowserChooser", args[index + 1]]) else { fputs("Invalid web URL\n", stderr); exit(2) }
+            guard let url = URLRouter.validatedIncomingURL(from: ["BrowserChooser", args[index + 1]]) else { fputs("Invalid web URL or local HTML file\n", stderr); exit(2) }
             let decision = routeDecision(for: url, profiles: availableProfiles().profiles)
             let destination = SafeLinkRouting.destination(for: url)
             let label = destination.map { URLRouter.hostLabel(for: $0.url) + ($0.isSafeLink ? " (via Safe Link)" : "") } ?? URLRouter.hostLabel(for: url)
             print(decision.profile.map { "\(label) → \($0.id)" } ?? "\(label) → chooser\(decision.issue.map { " (\($0))" } ?? "")")
             NSApp.terminate(nil); return
         }
-        if let url = URLRouter.validatedWebURL(from: CommandLine.arguments) {
+        if let url = URLRouter.validatedIncomingURL(from: CommandLine.arguments) {
             enqueue(url)
         } else {
             DispatchQueue.main.async { [weak self] in self?.presentEntryIfNeeded() }
@@ -77,10 +87,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
-        for url in urls where URLRouter.validatedWebURL(from: ["BrowserChooser", url.absoluteString]) != nil { enqueue(url) }
+        for url in urls {
+            if let validated = URLRouter.validatedIncomingURL(url) { enqueue(validated) }
+        }
+    }
+
+    func application(_ sender: NSApplication, openFiles filenames: [String]) {
+        for filename in filenames {
+            if let url = URLRouter.validatedIncomingURL(from: ["BrowserChooser", filename]) { enqueue(url) }
+        }
+        sender.reply(toOpenOrPrint: .success)
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag { presentEntryIfNeeded() }
+        return false
+    }
 
     private func enqueue(_ url: URL?) {
         guard let url else { return }
@@ -112,7 +136,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.presentNextIfNeeded()
-            self.terminateIfIdle()
+            self.hideIfIdle()
         }
     }
 
@@ -129,7 +153,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 _ = self.launchGate.finish(id)
                 self.automaticURL = nil
                 switch result {
-                case .success: self.presentNextIfNeeded(); self.terminateIfIdle()
+                case .success: self.focusHandedToBrowser = true; self.presentNextIfNeeded(); self.hideIfIdle()
                 case .failure(let error):
                     let issues = available.issues + [error.localizedDescription]
                     if self.settingsController != nil { self.deferredFailure = (url, available.profiles, issues) }
@@ -143,11 +167,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func presentChooser(_ url: URL, profiles: [BrowserProfile], issues: [String]) {
         if let fallbackObserver { fallbackObserver(url, issues); return }
-        guard !profiles.isEmpty else { showNoBrowserError(); return }
+        let destinations = DestinationPresentation.destinations(for: url, profiles: profiles, notionInstalled: notionAvailable())
+        guard !destinations.isEmpty else { showNoBrowserError(); return }
         let controller = ChooserWindowController(
-            url: url, profiles: ProfilePresentation.ordered(profiles), issues: issues,
+            url: url, destinations: destinations, issues: issues,
             settings: { [weak self] in self?.showSettings() },
-            choose: { [weak self] controller, profile in self?.launch(url, in: profile, from: controller) },
+            choose: { [weak self] controller, destination in self?.launch(url, in: destination, from: controller) },
             closed: { [weak self] controller in self?.chooserDidClose(controller) }
         )
         chooserController = controller
@@ -155,26 +180,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    private func launch(_ url: URL, in profile: BrowserProfile, from controller: ChooserWindowController) {
+    private func launch(_ url: URL, in destination: ChooserDestination, from controller: ChooserWindowController) {
         guard chooserController === controller, controller.beginLaunch() else { return }
         guard launchGate.begin(controller.requestID) else {
             controller.finishLaunch()
             return
         }
         let requestID = controller.requestID
-        browserOpener(url, profile) { [weak self] result in
+        controller.window?.orderOut(nil)  // Feels instant; the window comes back only if the launch fails.
+        let completion: @MainActor (Result<Void, Error>) -> Void = { [weak self] result in
             guard let self,
                   self.chooserController === controller,
                   self.launchGate.isActive(requestID) else { return }
             switch result {
-            case .success: controller.close()
+            case .success: self.focusHandedToBrowser = true; controller.close()
             case .failure(let error):
                 _ = self.launchGate.finish(requestID)
                 controller.finishLaunch()
+                controller.showWindow(nil)
                 if self.settingsController != nil { self.deferredManualError = error }
                 else { self.showLaunchError(error, for: controller) }
             }
         }
+        DestinationLauncher.open(url, in: destination, browserOpener: browserOpener, notionOpener: notionOpener, completion: completion)
     }
 
     private func chooserDidClose(_ controller: ChooserWindowController) {
@@ -184,7 +212,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.presentNextIfNeeded()
-            self.terminateIfIdle()
+            self.hideIfIdle()
         }
     }
 
@@ -199,7 +227,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         alert.informativeText = "Chrome, Edge, or Safari could not be found."
         alert.addButton(withTitle: "Close")
         alert.runModal()
-        if pendingURLs.isEmpty { terminateIfIdle() } else { presentNextIfNeeded() }
+        if pendingURLs.isEmpty { hideIfIdle() } else { presentNextIfNeeded() }
     }
 
     private func availableProfiles() -> (profiles: [BrowserProfile], issues: [String]) {
@@ -219,6 +247,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func routeDecision(for url: URL, profiles: [BrowserProfile]) -> (profile: BrowserProfile?, issue: String?) {
+        if url.isFileURL { return (nil, nil) }
+        // Notion page links need an account choice. A saved browser route would hide that choice.
+        if let destination = SafeLinkRouting.destination(for: url), DestinationPresentation.isNotionPage(destination.url) {
+            let hasSavedRoute = RuleRouting.matchingRule(for: destination.url, in: ruleStore.load()) != nil
+            return (nil, hasSavedRoute ? "Choose Notion or a browser for this page. Its saved route is paused." : nil)
+        }
         guard let destination = SafeLinkRouting.destination(for: url),
               let rule = RuleRouting.matchingRule(for: destination.url, in: ruleStore.load()) else { return (nil, nil) }
         guard let profile = RuleRouting.availableProfile(for: rule, profiles: profiles) else {
@@ -241,15 +275,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             else if let failure = self.deferredFailure {
                 self.deferredFailure = nil
                 self.presentChooser(failure.url, profiles: failure.profiles, issues: failure.issues)
-            } else { self.presentNextIfNeeded(); self.terminateIfIdle() }
+            } else { self.presentNextIfNeeded(); self.hideIfIdle() }
         }
         settingsController = controller
         controller.showWindow(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    private func terminateIfIdle() {
-        if fallbackObserver == nil && chooserController == nil && entryController == nil && settingsController == nil && automaticURL == nil && pendingURLs.isEmpty { NSApp.terminate(nil) }
+    // Stay resident when idle: a cold launch per link costs ~0.5 s. Hiding hands focus back to the previous app.
+    private func hideIfIdle() {
+        if focusHandedToBrowser { focusHandedToBrowser = false; return }  // The browser takes focus; hiding would hand it elsewhere.
+        if fallbackObserver == nil && chooserController == nil && entryController == nil && settingsController == nil && automaticURL == nil && pendingURLs.isEmpty { NSApp.hide(nil) }
     }
 
     private func installMenu() {
@@ -262,6 +298,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         appItem.submenu = appMenu
         menu.addItem(appItem)
         NSApp.mainMenu = menu
+    }
+}
+
+enum DestinationLauncher {
+    @MainActor static func open(_ url: URL, in destination: ChooserDestination,
+                                browserOpener: AppDelegate.OpenBrowser, notionOpener: AppDelegate.OpenNotion,
+                                completion: @escaping @MainActor (Result<Void, Error>) -> Void) {
+        switch destination {
+        case .notion: notionOpener(url, completion)
+        case .browser(let profile): browserOpener(url, profile, completion)
+        }
     }
 }
 
@@ -283,17 +330,53 @@ enum BrowserLauncher {
     }
 
     @MainActor static func open(_ url: URL, in profile: BrowserProfile, completion: @escaping @MainActor (Result<Void, Error>) -> Void) {
-        let request = BrowserLaunchRequest(url: url, profile: profile)
+        let bundleID = profile.browser.bundleIdentifier
+        let running = profile.browser == .safari ? nil : NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first
+        let request = BrowserLaunchRequest(url: url, profile: profile, runningExecutable: running?.executableURL?.path)
+        if #available(macOS 14.0, *) { NSApp.yieldActivation(toApplicationWithBundleIdentifier: bundleID) }
         let task = Process()
         task.executableURL = URL(fileURLWithPath: request.executablePath)
         task.arguments = request.arguments
         task.terminationHandler = { process in
             DispatchQueue.main.async {
-                if process.terminationStatus == 0 { completion(.success(())) }
+                if process.terminationStatus == 0 { running?.activate(); completion(.success(())) }
                 else { completion(.failure(BrowserLaunchError.exited(process.terminationStatus))) }
             }
         }
         do { try task.run() }
         catch { completion(.failure(BrowserLaunchError.couldNotStart(error.localizedDescription))) }
+    }
+}
+
+struct NotionLaunchRequest: Equatable {
+    let bundleIdentifier = "notion.id"
+    let url: URL
+
+    init?(url: URL) {
+        guard DestinationPresentation.isNotionPage(url) else { return nil }
+        self.url = url
+    }
+}
+
+enum NotionLauncher {
+    static let bundleIdentifier = "notion.id"
+
+    @MainActor static func isAvailable() -> Bool {
+        NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleIdentifier) != nil
+    }
+
+    @MainActor static func open(_ url: URL, completion: @escaping @MainActor (Result<Void, Error>) -> Void) {
+        guard let request = NotionLaunchRequest(url: url),
+              let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleIdentifier) else {
+            completion(.failure(BrowserLaunchError.couldNotStart("Notion is unavailable for this link")))
+            return
+        }
+        let configuration = NSWorkspace.OpenConfiguration()
+        NSWorkspace.shared.open([request.url], withApplicationAt: appURL, configuration: configuration) { _, error in
+            Task { @MainActor in
+                if let error { completion(.failure(error)) }
+                else { completion(.success(())) }
+            }
+        }
     }
 }

@@ -30,7 +30,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         heading.font = .systemFont(ofSize: 16, weight: .semibold)
         let hint = NSTextField(labelWithString: "Enter a host or domain. Host rules take priority.")
         hint.textColor = .secondaryLabelColor
-        matchPicker.addItems(withTitles: ["Exact host", "Domain in URL (including emails)"])
+        matchPicker.addItems(withTitles: ["Exact host", "Domain in URL (including emails)", "Text anywhere in URL"])
         matchPicker.target = self
         matchPicker.action = #selector(matchKindChanged)
         hostField.placeholderString = "work.example.com"
@@ -86,12 +86,12 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             guard let host = RuleRouting.normalizedHost(hostField.stringValue) else { throw RuleError.invalidHost }
             let rawPath = pathField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
             let pathPrefix: String?
-            if matchPicker.indexOfSelectedItem == 1 || rawPath.isEmpty { pathPrefix = nil }
+            if selectedMatchKind != .host || rawPath.isEmpty { pathPrefix = nil }
             else { guard let path = RuleRouting.normalizedPathPrefix(rawPath) else { throw RuleError.invalidPathPrefix }; pathPrefix = path }
             guard profilePicker.indexOfSelectedItem >= 0, profilePicker.indexOfSelectedItem < profiles.count else { throw RuleError.invalidProfile }
             var rules = store.load()
             if let editingID { rules.removeAll { $0.id == editingID } }
-            let rule = RoutingRule(host: host, profileID: profiles[profilePicker.indexOfSelectedItem].id, enabled: enabledButton.state == .on, pathPrefix: pathPrefix, matchKind: matchPicker.indexOfSelectedItem == 1 ? .urlDomain : nil)
+            let rule = RoutingRule(host: host, profileID: profiles[profilePicker.indexOfSelectedItem].id, enabled: enabledButton.state == .on, pathPrefix: pathPrefix, matchKind: selectedMatchKind == .host ? nil : selectedMatchKind)
             if rules.contains(where: { $0.id == rule.id }) { throw RuleError.duplicateHost }
             rules.append(rule)
             try store.save(rules.sorted { $0.id < $1.id })
@@ -113,7 +113,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         errorLabel.isHidden = true
     }
 
-    var selectedMatchKind: RoutingMatchKind { matchPicker.indexOfSelectedItem == 1 ? .urlDomain : .host }
+    var selectedMatchKind: RoutingMatchKind { [.host, .urlDomain, .urlText][max(0, matchPicker.indexOfSelectedItem)] }
 
     @objc private func matchKindChanged() {
         pathField.isEnabled = selectedMatchKind == .host
@@ -128,7 +128,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         guard rules.indices.contains(index) else { return }
         let rule = rules[index]
         editingID = rule.id
-        matchPicker.selectItem(at: rule.kind == .urlDomain ? 1 : 0)
+        matchPicker.selectItem(at: [.host, .urlDomain, .urlText].firstIndex(of: rule.kind) ?? 0)
         matchKindChanged()
         hostField.stringValue = rule.host
         pathField.stringValue = rule.pathPrefix ?? ""
@@ -155,7 +155,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             row.orientation = .horizontal
             row.spacing = 10
             let name = profiles.first(where: { $0.id == rule.profileID })?.displayName ?? "Unavailable: \(rule.profileID)"
-            let label = NSTextField(labelWithString: "\(rule.enabled ? "" : "Off · ")\(rule.kind == .urlDomain ? "Domain in URL: " : "")\(rule.host)\(rule.pathPrefix ?? "")  →  \(name)")
+            let label = NSTextField(labelWithString: "\(rule.enabled ? "" : "Off · ")\(rule.kind == .urlDomain ? "Domain in URL: " : rule.kind == .urlText ? "Text in URL: " : "")\(rule.host)\(rule.pathPrefix ?? "")  →  \(name)")
             label.lineBreakMode = .byTruncatingMiddle
             label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             let edit = NSButton(title: "Edit", target: self, action: #selector(editRule(_:)))

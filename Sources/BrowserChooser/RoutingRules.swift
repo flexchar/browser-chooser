@@ -11,7 +11,7 @@ struct RoutingRule: Codable, Equatable, Identifiable {
 }
 
 enum RoutingMatchKind: String, Codable {
-    case host, urlDomain
+    case host, urlDomain, urlText
 }
 
 enum RuleError: LocalizedError {
@@ -75,7 +75,9 @@ enum RuleRouting {
             return safePrefixPath && (path == prefix || path.hasPrefix(prefix + "/"))
         }.max { ($0.pathPrefix?.count ?? 0) < ($1.pathPrefix?.count ?? 0) }
         if let hostMatch { return hostMatch }
-        return rules.first { $0.enabled && $0.kind == .urlDomain && containsDomain($0.host, in: url) }
+        if let domainMatch = rules.first(where: { $0.enabled && $0.kind == .urlDomain && containsDomain($0.host, in: url) }) { return domainMatch }
+        let text = url.absoluteString.removingPercentEncoding?.lowercased() ?? url.absoluteString.lowercased()
+        return rules.first { $0.enabled && $0.kind == .urlText && text.contains($0.host) }
     }
 
     // Decode once so query emails and escaped destinations use the same domain boundaries.
@@ -155,9 +157,9 @@ struct AddRuleArguments: Equatable {
         var matchKind: RoutingMatchKind?
         var index = 1
         while index < arguments.count {
-            if arguments[index] == "--url-domain" {
+            if arguments[index] == "--url-domain" || arguments[index] == "--url-text" {
                 guard matchKind == nil else { return nil }
-                matchKind = .urlDomain; index += 1; continue
+                matchKind = arguments[index] == "--url-domain" ? .urlDomain : .urlText; index += 1; continue
             }
             guard index + 1 < arguments.count else { return nil }
             switch arguments[index] {
@@ -172,7 +174,7 @@ struct AddRuleArguments: Equatable {
             index += 2
         }
         guard let profileID else { return nil }
-        guard matchKind != .urlDomain || pathPrefix == nil else { return nil }
+        guard matchKind == nil || matchKind == .host || pathPrefix == nil else { return nil }
         return AddRuleArguments(host: host, pathPrefix: pathPrefix, profileID: profileID, matchKind: matchKind)
     }
 }
@@ -188,7 +190,7 @@ final class RoutingRuleStore {
         var seen = Set<String>()
         return decoded.filter { rule in
             guard RuleRouting.normalizedHost(rule.host) == rule.host,
-                  (rule.kind != .urlDomain || rule.pathPrefix == nil),
+                  (rule.kind == .host || rule.pathPrefix == nil),
                   rule.pathPrefix.map({ RuleRouting.normalizedPathPrefix($0) == $0 }) ?? true,
                   BrowserProfile.validID(rule.profileID), !seen.contains(rule.id) else { return false }
             seen.insert(rule.id)
@@ -200,7 +202,7 @@ final class RoutingRuleStore {
         var seen = Set<String>()
         for rule in rules {
             guard RuleRouting.normalizedHost(rule.host) == rule.host else { throw RuleError.invalidHost }
-            guard rule.kind != .urlDomain || rule.pathPrefix == nil else { throw RuleError.invalidPathPrefix }
+            guard rule.kind == .host || rule.pathPrefix == nil else { throw RuleError.invalidPathPrefix }
             guard rule.pathPrefix.map({ RuleRouting.normalizedPathPrefix($0) == $0 }) ?? true else { throw RuleError.invalidPathPrefix }
             guard BrowserProfile.validID(rule.profileID) else { throw RuleError.invalidProfile }
             guard seen.insert(rule.id).inserted else { throw RuleError.duplicateHost }

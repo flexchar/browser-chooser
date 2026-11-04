@@ -4,13 +4,13 @@ import Foundation
 @MainActor
 final class ChooserWindowController: NSWindowController {
     let requestID = UUID()
-    private let choose: @MainActor (ChooserWindowController, BrowserProfile) -> Void
+    private let choose: @MainActor (ChooserWindowController, ChooserDestination) -> Void
     private let closed: @MainActor (ChooserWindowController) -> Void
     private let settings: @MainActor () -> Void
     private var isLaunching = false
     private var isShowingSettings = false
 
-    init(url: URL, profiles: [BrowserProfile], issues: [String], settings: @escaping @MainActor () -> Void = {}, choose: @escaping @MainActor (ChooserWindowController, BrowserProfile) -> Void,
+    init(url: URL, destinations: [ChooserDestination], issues: [String], settings: @escaping @MainActor () -> Void = {}, choose: @escaping @MainActor (ChooserWindowController, ChooserDestination) -> Void,
          closed: @escaping @MainActor (ChooserWindowController) -> Void) {
         self.choose = choose
         self.closed = closed
@@ -19,11 +19,11 @@ final class ChooserWindowController: NSWindowController {
         window.title = "Choose a browser"
         super.init(window: window)
         window.delegate = self
-        window.contentViewController = ChooserView(url: url, profiles: profiles, issues: issues, settings: { [weak self] in self?.openSettings() }) { [weak self] profile in
+        window.contentViewController = ChooserView(url: url, destinations: destinations, issues: issues, settings: { [weak self] in self?.openSettings() }) { [weak self] destination in
             guard let self else { return }
-            self.choose(self, profile)
+            self.choose(self, destination)
         }
-        window.setContentSize(ChooserView.contentSize(for: profiles.count))
+        window.setContentSize(ChooserView.contentSize(for: destinations.count))
         let pointer = NSEvent.mouseLocation
         if let screen = NSScreen.screens.first(where: { $0.frame.contains(pointer) }) ?? NSScreen.main ?? NSScreen.screens.first {
             window.setFrame(ChooserPlacement.frame(for: window.frame.size, near: pointer, in: screen.visibleFrame), display: false)
@@ -98,14 +98,14 @@ final class ChooserView: NSViewController {
         NSSize(width: width, height: CGFloat(min(profileCount, 7)) * rowHeight + listPadding + footerHeight)
     }
 
-    private let profiles: [BrowserProfile]
-    private let choose: @MainActor (BrowserProfile) -> Void
+    private let destinations: [ChooserDestination]
+    private let choose: @MainActor (ChooserDestination) -> Void
     private let settings: @MainActor () -> Void
     private var keyMonitor: Any?
     private var rows: [ChooserRowButton] = []
 
-    init(url: URL, profiles: [BrowserProfile], issues: [String], settings: @escaping @MainActor () -> Void = {}, choose: @escaping @MainActor (BrowserProfile) -> Void) {
-        self.profiles = profiles
+    init(url: URL, destinations: [ChooserDestination], issues: [String], settings: @escaping @MainActor () -> Void = {}, choose: @escaping @MainActor (ChooserDestination) -> Void) {
+        self.destinations = destinations
         self.choose = choose
         self.settings = settings
         super.init(nibName: nil, bundle: nil)
@@ -123,8 +123,8 @@ final class ChooserView: NSViewController {
         list.spacing = 0
         list.edgeInsets = NSEdgeInsets(top: 6, left: 7, bottom: 6, right: 7)
         list.translatesAutoresizingMaskIntoConstraints = false
-        for (index, profile) in profiles.enumerated() {
-            let row = ChooserRowButton(profile: profile, shortcut: index < 9 ? index + 1 : nil)
+        for (index, destination) in destinations.enumerated() {
+            let row = ChooserRowButton(destination: destination, shortcut: index < 9 ? index + 1 : nil)
             row.tag = index
             row.target = self
             row.action = #selector(selectProfile(_:))
@@ -140,7 +140,7 @@ final class ChooserView: NSViewController {
         }
 
         let scroll = NSScrollView()
-        scroll.hasVerticalScroller = profiles.count > 7
+        scroll.hasVerticalScroller = destinations.count > 7
         scroll.autohidesScrollers = true
         scroll.drawsBackground = false
         scroll.borderType = .noBorder
@@ -211,8 +211,8 @@ final class ChooserView: NSViewController {
             guard let self else { return event }
             guard self.view.window === NSApp.keyWindow, self.view.window?.attachedSheet == nil else { return event }
             if event.keyCode == 53 { self.view.window?.close(); return nil }
-            if let text = event.characters, let number = Int(text), (1...min(9, self.profiles.count)).contains(number) {
-                self.choose(self.profiles[number - 1]); return nil
+            if let text = event.characters, let number = Int(text), (1...min(9, self.destinations.count)).contains(number) {
+                self.choose(self.destinations[number - 1]); return nil
             }
             return event
         }
@@ -224,7 +224,7 @@ final class ChooserView: NSViewController {
         keyMonitor = nil
     }
 
-    @objc private func selectProfile(_ sender: NSButton) { choose(profiles[sender.tag]) }
+    @objc private func selectProfile(_ sender: NSButton) { choose(destinations[sender.tag]) }
     @objc private func openSettings() { settings() }
 }
 
@@ -237,14 +237,14 @@ private final class ChooserRowButton: NSButton {
     var isSelectedRow = false { didSet { updateBackground() } }
     var onHover: (() -> Void)?
 
-    init(profile: BrowserProfile, shortcut: Int?) {
+    init(destination: ChooserDestination, shortcut: Int?) {
         super.init(frame: .zero)
         title = ""
         isBordered = false
         wantsLayer = true
         layer?.cornerRadius = 8
-        toolTip = profile.displayName
-        setAccessibilityLabel(profile.displayName)
+        toolTip = destination == .notion ? "Opens with accounts signed into Notion" : destination.displayName
+        setAccessibilityLabel(destination.displayName)
         translatesAutoresizingMaskIntoConstraints = false
 
         let number = NSTextField(labelWithString: shortcut.map { "\($0)." } ?? "")
@@ -255,7 +255,12 @@ private final class ChooserRowButton: NSButton {
         number.translatesAutoresizingMaskIntoConstraints = false
         addSubview(number)
 
-        let browser = NSTextField(labelWithString: profile.browser.displayName)
+        let browser = NSTextField(labelWithString: {
+            switch destination {
+            case .notion: "Notion"
+            case .browser(let profile): profile.browser.displayName
+            }
+        }())
         browser.font = .systemFont(ofSize: 13, weight: .medium)
         browser.textColor = .white
         browser.alignment = .left
@@ -263,7 +268,12 @@ private final class ChooserRowButton: NSButton {
         browser.translatesAutoresizingMaskIntoConstraints = false
         addSubview(browser)
 
-        let profileName = NSTextField(labelWithString: profile.browser == .safari ? "" : profile.menuName)
+        let profileName = NSTextField(labelWithString: {
+            switch destination {
+            case .notion: "App"
+            case .browser(let profile): profile.browser == .safari ? "" : profile.menuName
+            }
+        }())
         profileName.font = .systemFont(ofSize: 13, weight: .medium)
         profileName.textColor = .white
         profileName.alignment = .left
@@ -273,7 +283,13 @@ private final class ChooserRowButton: NSButton {
         addSubview(profileName)
 
         let icon = NSImageView()
-        if let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: profile.browser.bundleIdentifier) {
+        let bundleID: String = {
+            switch destination {
+            case .notion: "notion.id"
+            case .browser(let profile): profile.browser.bundleIdentifier
+            }
+        }()
+        if let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
             icon.image = NSWorkspace.shared.icon(forFile: appURL.path)
         }
         icon.imageScaling = .scaleProportionallyDown

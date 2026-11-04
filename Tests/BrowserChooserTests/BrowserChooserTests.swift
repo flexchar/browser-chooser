@@ -275,7 +275,7 @@ final class BrowserChooserTests: XCTestCase {
     }
 
     @MainActor func testHiddenChooserDoesNotCloseOnSettingsFocus() {
-        let chooser = ChooserWindowController(url: URL(string: "https://example.com")!, profiles: [BrowserProfile(browser: .safari, directory: nil, name: "Safari")], issues: [], choose: { _, _ in }, closed: { _ in })
+        let chooser = ChooserWindowController(url: URL(string: "https://example.com")!, destinations: [.browser(BrowserProfile(browser: .safari, directory: nil, name: "Safari"))], issues: [], choose: { _, _ in }, closed: { _ in })
         XCTAssertTrue(chooser.shouldCloseOnResignKey)
         chooser.hideForSettings()
         XCTAssertFalse(chooser.shouldCloseOnResignKey)
@@ -285,6 +285,54 @@ final class BrowserChooserTests: XCTestCase {
         XCTAssertNil(URLRouter.validatedWebURL(from: ["BrowserChooser", "zoommtg://zoom.us/join"]))
         XCTAssertNil(URLRouter.validatedWebURL(from: ["BrowserChooser", "file:///tmp/test"]))
         XCTAssertNil(URLRouter.validatedWebURL(from: ["BrowserChooser", "https:///missing-host"]))
+    }
+
+    func testIncomingLocalHTMLFileAcceptsUnicodeAndSpacesButRejectsOtherFiles() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let html = directory.appendingPathComponent("Hjemmeside æ ø.html")
+        let htm = directory.appendingPathComponent("older.HTM")
+        let text = directory.appendingPathComponent("notes.txt")
+        for file in [html, htm, text] { try Data("test".utf8).write(to: file) }
+
+        XCTAssertEqual(URLRouter.validatedIncomingURL(html), html)
+        XCTAssertEqual(URLRouter.validatedIncomingURL(from: ["BrowserChooser", html.path]), html)
+        XCTAssertEqual(URLRouter.validatedIncomingURL(from: ["BrowserChooser", html.absoluteString]), html)
+        XCTAssertEqual(URLRouter.validatedIncomingURL(htm), htm)
+        XCTAssertEqual(URLRouter.hostLabel(for: html), "Hjemmeside æ ø.html")
+        XCTAssertNil(URLRouter.validatedIncomingURL(text))
+        XCTAssertNil(URLRouter.validatedIncomingURL(from: ["BrowserChooser", text.path]))
+        XCTAssertNil(URLRouter.validatedIncomingURL(directory.appendingPathComponent("missing.html")))
+        XCTAssertNil(URLRouter.validatedIncomingURL(URL(string: "file://remote.example.com/tmp/test.html")!))
+        XCTAssertNil(URLRouter.validatedIncomingURL(URL(string: "zoommtg://zoom.us/join")!))
+    }
+
+    @MainActor func testHTMLFileContainingSavedDomainAlwaysShowsChooserAndLaunchesOriginalFileURL() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("work.example.com æ.html")
+        try Data("<html></html>".utf8).write(to: file)
+        let suite = "test.browserchooser.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = RoutingRuleStore(defaults: defaults)
+        try store.save([RoutingRule(host: "work.example.com", profileID: "chrome:Default", matchKind: .urlDomain)])
+        let chrome = BrowserProfile(browser: .chrome, directory: "Default", name: "Work")
+        let safari = BrowserProfile(browser: .safari, directory: nil, name: "Safari")
+        var automaticLaunches: [URL] = []
+        var choices: [URL] = []
+        let app = AppDelegate(ruleStore: store, profileProvider: { ([chrome, safari], []) },
+                              browserOpener: { url, _, _ in automaticLaunches.append(url) },
+                              fallbackObserver: { url, _ in choices.append(url) })
+        app.application(NSApplication.shared, open: [file])
+        XCTAssertEqual(choices, [file])
+        XCTAssertTrue(automaticLaunches.isEmpty)
+        XCTAssertEqual(DestinationPresentation.destinations(for: file, profiles: [chrome, safari], notionInstalled: true),
+                       [.browser(chrome), .browser(safari)])
+        XCTAssertEqual(BrowserLaunchRequest(url: file, profile: chrome).arguments.last, file.absoluteString)
+        XCTAssertEqual(BrowserLaunchRequest(url: file, profile: safari).arguments.last, file.absoluteString)
     }
 
     func testProfileDiscoveryUsesNamesAndSkipsMalformedEntries() throws {
@@ -300,7 +348,7 @@ final class BrowserChooserTests: XCTestCase {
     }
 
     func testSafariIsAlwaysAvailableFallback() {
-        XCTAssertEqual(ProfileDiscovery().allProfiles().last, BrowserProfile(browser: .safari, directory: nil, name: "Safari"))
+        XCTAssertTrue(ProfileDiscovery().allProfiles().contains(BrowserProfile(browser: .safari, directory: nil, name: "Safari")))
     }
 
     func testPersonalShortcutOrderAndRoutingStayBoundToProfileDirectories() {
@@ -315,29 +363,58 @@ final class BrowserChooserTests: XCTestCase {
         ]
         let ordered = ProfilePresentation.ordered(profiles)
         XCTAssertEqual(ordered.map(\.displayName), [
-            "Edge - Personal", "Chrome - Work", "Chrome - ClientA",
-            "Chrome - Consulting", "Chrome - Studio", "Chrome - ClientB", "Safari"
+            "Edge - Personal", "Chrome - Work", "Chrome - Consulting",
+            "Chrome - ClientB", "Chrome - Studio", "Safari", "Chrome - ClientA"
         ])
         XCTAssertEqual(ordered.map(\.menuName), [
-            "Personal", "Work", "ClientA", "Consulting", "Studio", "ClientB", "Safari"
+            "Personal", "Work", "Consulting", "ClientB", "Studio", "Safari", "ClientA"
         ])
         XCTAssertEqual(ordered.map(\.id), [
-            "edge:Default", "chrome:Default", "chrome:Profile 2", "chrome:Profile 3",
-            "chrome:Profile 4", "chrome:Profile 6", "safari:safari"
+            "edge:Default", "chrome:Default", "chrome:Profile 3", "chrome:Profile 6",
+            "chrome:Profile 4", "safari:safari", "chrome:Profile 2"
         ])
         let url = URL(string: "https://example.com")!
-        XCTAssertEqual(BrowserLaunchRequest(url: url, profile: ordered[0]).arguments[4], "--profile-directory=Default")
-        XCTAssertEqual(BrowserLaunchRequest(url: url, profile: ordered[1]).arguments[4], "--profile-directory=Default")
+        XCTAssertEqual(BrowserLaunchRequest(url: url, profile: ordered[0]).arguments[3], "--profile-directory=Default")
+        XCTAssertEqual(BrowserLaunchRequest(url: url, profile: ordered[1]).arguments[3], "--profile-directory=Default")
         let anotherEdge = BrowserProfile(browser: .edge, directory: "Profile 2", name: "Other")
-        XCTAssertEqual(ProfilePresentation.ordered(profiles + [anotherEdge]).last, anotherEdge)
+        XCTAssertEqual(ProfilePresentation.ordered(profiles + [anotherEdge]).dropLast().last, anotherEdge)
         XCTAssertEqual(anotherEdge.displayName, "Edge - Other")
     }
 
-    func testChromiumLaunchUsesBundleIdentifierNewInstanceAndExactProfileDirectory() {
+    func testChromiumLaunchUsesBundleIdentifierAndExactProfileDirectory() {
         let profile = BrowserProfile(browser: .chrome, directory: "Profile 9", name: "Client")
         let request = BrowserLaunchRequest(url: URL(string: "https://example.com/a")!, profile: profile)
         XCTAssertEqual(request.executablePath, "/usr/bin/open")
-        XCTAssertEqual(request.arguments, ["-n", "-b", "com.google.Chrome", "--args", "--profile-directory=Profile 9", "https://example.com/a"])
+        XCTAssertEqual(request.arguments, ["-b", "com.google.Chrome", "--args", "--profile-directory=Profile 9", "https://example.com/a"])
+    }
+
+    func testRunningChromiumGetsLinkFromItsOwnBinary() {
+        let profile = BrowserProfile(browser: .chrome, directory: "Profile 9", name: "Client")
+        let binary = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+        let request = BrowserLaunchRequest(url: URL(string: "https://example.com/a")!, profile: profile, runningExecutable: binary)
+        XCTAssertEqual(request.executablePath, binary)
+        XCTAssertEqual(request.arguments, ["--profile-directory=Profile 9", "https://example.com/a"])
+    }
+
+    func testURLTextRuleMatchesAnywhereAfterHostAndDomainRules() {
+        let joe = RoutingRule(host: "joejuice", profileID: "chrome:Default", matchKind: .urlText)
+        let personal = RoutingRule(host: "personal.example.com", profileID: "edge:Default", matchKind: .urlDomain)
+        for link in ["https://joejuice.sharepoint.com/sites/x", "https://joejuice-my.sharepoint.com/a", "https://example.com/?to=Ann%40JoeJuice.com"] {
+            XCTAssertEqual(RuleRouting.matchingRule(for: URL(string: link)!, in: [joe, personal])?.profileID, "chrome:Default", link)
+        }
+        XCTAssertNil(RuleRouting.matchingRule(for: URL(string: "https://joeandthejuice.com")!, in: [joe]))
+        XCTAssertEqual(RuleRouting.matchingRule(for: URL(string: "https://personal.example.com/joejuice")!, in: [joe, personal])?.profileID, "edge:Default")
+        XCTAssertEqual(AddRuleArguments.parse(["joejuice", "--url-text", "--profile", "chrome:Default"])?.matchKind, .urlText)
+        XCTAssertNil(AddRuleArguments.parse(["joejuice", "--url-text", "--path-prefix", "/a", "--profile", "chrome:Default"]))
+    }
+
+    func testProfileOrderPinsClientProfilesAndPutsDSLast() {
+        let ids = ["chrome:Profile 2", "edge:Profile 1", "chrome:Profile 4", "chrome:Profile 6", "chrome:Profile 3", "chrome:Profile 7", "chrome:Default", "edge:Default"]
+        let profiles = ids.map { id -> BrowserProfile in
+            let parts = id.split(separator: ":").map(String.init)
+            return BrowserProfile(browser: BrowserKind(rawValue: parts[0])!, directory: parts[1], name: parts[1])
+        } + [BrowserProfile(browser: .safari, directory: nil, name: "Safari")]
+        XCTAssertEqual(ProfilePresentation.ordered(profiles).map(\.id), ["edge:Default", "chrome:Default", "chrome:Profile 7", "chrome:Profile 3", "chrome:Profile 6", "chrome:Profile 4", "edge:Profile 1", "safari:safari", "chrome:Profile 2"])
     }
 
     func testSafariLaunchTargetsSafariInsteadOfDefaultHandler() {
@@ -371,7 +448,7 @@ final class BrowserChooserTests: XCTestCase {
     @MainActor func testChooserWindowKeepsSevenProfileButtonsInVisibleContent() throws {
         let profiles = (1...6).map { BrowserProfile(browser: .chrome, directory: "Profile \($0)", name: "Test \($0)") } +
             [BrowserProfile(browser: .safari, directory: nil, name: "Safari")]
-        let chooser = ChooserWindowController(url: URL(string: "https://example.com")!, profiles: profiles, issues: [], choose: { _, _ in }, closed: { _ in })
+        let chooser = ChooserWindowController(url: URL(string: "https://example.com")!, destinations: profiles.map(ChooserDestination.browser), issues: [], choose: { _, _ in }, closed: { _ in })
         let window = try XCTUnwrap(chooser.window)
         let scroll = try XCTUnwrap(window.contentViewController?.view.subviews.compactMap { $0 as? NSScrollView }.first)
         window.contentView?.layoutSubtreeIfNeeded()
@@ -399,7 +476,7 @@ final class BrowserChooserTests: XCTestCase {
             BrowserProfile(browser: .chrome, directory: "Default", name: "CONSULTING WORK"),
             BrowserProfile(browser: .safari, directory: nil, name: "Safari")
         ]
-        let chooser = ChooserWindowController(url: URL(string: "https://example.com")!, profiles: profiles, issues: [], choose: { _, _ in }, closed: { _ in })
+        let chooser = ChooserWindowController(url: URL(string: "https://example.com")!, destinations: profiles.map(ChooserDestination.browser), issues: [], choose: { _, _ in }, closed: { _ in })
         let window = try XCTUnwrap(chooser.window)
         window.contentView?.layoutSubtreeIfNeeded()
         let scroll = try XCTUnwrap(window.contentViewController?.view.subviews.compactMap { $0 as? NSScrollView }.first)
@@ -427,7 +504,7 @@ final class BrowserChooserTests: XCTestCase {
 
     @MainActor func testLongChooserStartsAtFirstProfiles() throws {
         let profiles = (1...10).map { BrowserProfile(browser: .chrome, directory: "Profile \($0)", name: "Test \($0)") }
-        let chooser = ChooserWindowController(url: URL(string: "https://example.com")!, profiles: profiles, issues: [], choose: { _, _ in }, closed: { _ in })
+        let chooser = ChooserWindowController(url: URL(string: "https://example.com")!, destinations: profiles.map(ChooserDestination.browser), issues: [], choose: { _, _ in }, closed: { _ in })
         let window = try XCTUnwrap(chooser.window)
         let scroll = try XCTUnwrap(window.contentViewController?.view.subviews.compactMap { $0 as? NSScrollView }.first)
         window.contentView?.layoutSubtreeIfNeeded()
@@ -469,5 +546,94 @@ final class BrowserChooserTests: XCTestCase {
         let result = ProfileDiscovery().inspect(.chrome, localStateURL: missing)
         XCTAssertTrue(result.profiles.isEmpty)
         XCTAssertEqual(result.issue, "Chrome: profile data was not found")
+    }
+
+    func testLumifonePrecedesOtherDiscoveredProfilesWithoutChangingLaunchDirectory() {
+        let profiles = [
+            BrowserProfile(browser: .chrome, directory: "Profile 2", name: "Other"),
+            BrowserProfile(browser: .chrome, directory: "Profile 7", name: "Lumifone"),
+            BrowserProfile(browser: .edge, directory: "Default", name: "Personal"),
+            BrowserProfile(browser: .chrome, directory: "Default", name: "JOE")
+        ]
+        let ordered = ProfilePresentation.ordered(profiles)
+        XCTAssertEqual(ordered.map(\.id), ["edge:Default", "chrome:Default", "chrome:Profile 7", "chrome:Profile 2"])
+        XCTAssertEqual(BrowserLaunchRequest(url: URL(string: "https://example.com")!, profile: ordered[2]).arguments[3], "--profile-directory=Profile 7")
+    }
+
+    func testNotionPageHostsRequireRealPageIDAndExactHost() {
+        let id = "0123456789abcdef0123456789abcdef"
+        for link in ["https://app.notion.com/p/\(id)", "https://notion.so/Workspace-\(id)", "https://www.notion.so/\(id)", "https://www.notion.com/p/\(id)"] {
+            XCTAssertTrue(DestinationPresentation.isNotionPage(URL(string: link)!))
+        }
+        for link in ["https://www.notion.com/help/", "https://www.notion.com/", "https://app.notion.com/login", "https://app.notion.com.evil.test/p/\(id)", "https://fake-notion.so/\(id)", "https://notion.so/a\(id)"] {
+            XCTAssertFalse(DestinationPresentation.isNotionPage(URL(string: link)!))
+        }
+    }
+
+    func testNotionDestinationsKeepOriginalBrowserProfilesAndWrappedSafeLink() {
+        let page = URL(string: "https://app.notion.com/p/0123456789abcdef0123456789abcdef")!
+        let joe = BrowserProfile(browser: .chrome, directory: "Default", name: "JOE")
+        let lumifone = BrowserProfile(browser: .chrome, directory: "Profile 7", name: "Lumifone")
+        let personal = BrowserProfile(browser: .edge, directory: "Default", name: "Personal")
+        let profiles = [lumifone, personal, joe]
+        XCTAssertEqual(DestinationPresentation.destinations(for: page, profiles: profiles, notionInstalled: true),
+                       [.notion, .browser(joe), .browser(personal), .browser(lumifone)])
+        XCTAssertEqual(DestinationPresentation.destinations(for: page, profiles: profiles, notionInstalled: false),
+                       [.browser(joe), .browser(personal), .browser(lumifone)])
+        XCTAssertEqual(DestinationPresentation.destinations(for: page, profiles: [], notionInstalled: true), [.notion])
+        let wrapped = safeLink(page.absoluteString)
+        XCTAssertEqual(DestinationPresentation.destinations(for: wrapped, profiles: profiles, notionInstalled: true),
+                       [.browser(joe), .browser(personal), .browser(lumifone)])
+        XCTAssertEqual(BrowserLaunchRequest(url: wrapped, profile: joe).arguments.last, wrapped.absoluteString)
+        let help = URL(string: "https://www.notion.com/help")!
+        XCTAssertEqual(DestinationPresentation.destinations(for: help, profiles: profiles, notionInstalled: true),
+                       [.browser(personal), .browser(joe), .browser(lumifone)])
+    }
+
+    func testNativeNotionRequestPassesOriginalHTTPPageURLToInstalledApp() {
+        let page = URL(string: "https://app.notion.com/p/0123456789abcdef0123456789abcdef?source=fixture")!
+        let request = NotionLaunchRequest(url: page)
+        XCTAssertEqual(request?.bundleIdentifier, "notion.id")
+        XCTAssertEqual(request?.url, page)
+        XCTAssertNil(NotionLaunchRequest(url: safeLink(page.absoluteString)))
+        XCTAssertNil(NotionLaunchRequest(url: URL(string: "https://www.notion.com/help")!))
+    }
+
+    @MainActor func testSelectingNativeNotionDispatchesOriginalURLAndReturnsFailure() {
+        let page = URL(string: "https://app.notion.com/p/0123456789abcdef0123456789abcdef")!
+        var browserCalls = 0
+        var receivedURL: URL?
+        var resultWasFailure = false
+        DestinationLauncher.open(page, in: .notion, browserOpener: { _, _, _ in browserCalls += 1 },
+                                 notionOpener: { url, completion in
+                                     receivedURL = url
+                                     completion(.failure(BrowserLaunchError.couldNotStart("fixture")))
+                                 }, completion: { result in
+                                     if case .failure = result { resultWasFailure = true }
+                                 })
+        XCTAssertEqual(receivedURL, page)
+        XCTAssertEqual(browserCalls, 0)
+        XCTAssertTrue(resultWasFailure, "the chooser must receive a native launch failure so it can unlock and show an error")
+    }
+
+    @MainActor func testSavedNotionPageRouteShowsChooserWarning() throws {
+        let suite = "test.browserchooser.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = RoutingRuleStore(defaults: defaults)
+        try store.save([RoutingRule(host: "app.notion.com", profileID: "chrome:Default")])
+        let joe = BrowserProfile(browser: .chrome, directory: "Default", name: "JOE")
+        var browserLaunches = 0
+        var fallbacks: [(URL, [String])] = []
+        let app = AppDelegate(ruleStore: store, profileProvider: { ([joe], []) },
+                              browserOpener: { _, _, _ in browserLaunches += 1 },
+                              notionAvailable: { true },
+                              fallbackObserver: { url, issues in fallbacks.append((url, issues)) })
+        let page = URL(string: "https://app.notion.com/p/0123456789abcdef0123456789abcdef")!
+        app.application(NSApplication.shared, open: [page])
+        XCTAssertEqual(browserLaunches, 0)
+        XCTAssertEqual(fallbacks.count, 1)
+        XCTAssertEqual(fallbacks[0].0, page)
+        XCTAssertTrue(fallbacks[0].1.contains { $0.contains("saved route is paused") })
     }
 }

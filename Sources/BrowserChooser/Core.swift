@@ -41,14 +41,22 @@ enum BrowserKind: String, CaseIterable, Sendable {
 }
 
 struct BrowserLaunchRequest: Equatable, Sendable {
-    let executablePath: String = "/usr/bin/open"
+    let executablePath: String
     let arguments: [String]
 
-    init(url: URL, profile: BrowserProfile) {
+    /// A running Chromium browser gets the link from its own binary, which hands it to the open instance with the
+    /// profile flag. `open -n` went through LaunchServices to start a second app instance and sometimes stalled for seconds.
+    init(url: URL, profile: BrowserProfile, runningExecutable: String? = nil) {
+        let chromiumArguments = ["--profile-directory=\(profile.directory ?? "Default")", url.absoluteString]
         if profile.browser == .safari {
+            executablePath = "/usr/bin/open"
             arguments = ["-b", profile.browser.bundleIdentifier, url.absoluteString]
+        } else if let runningExecutable {
+            executablePath = runningExecutable
+            arguments = chromiumArguments
         } else {
-            arguments = ["-n", "-b", profile.browser.bundleIdentifier, "--args", "--profile-directory=\(profile.directory ?? "Default")", url.absoluteString]
+            executablePath = "/usr/bin/open"
+            arguments = ["-b", profile.browser.bundleIdentifier, "--args"] + chromiumArguments
         }
     }
 }
@@ -76,15 +84,75 @@ struct BrowserProfile: Identifiable, Equatable, Sendable {
 
 enum ProfilePresentation {
     // These are local profile directories, not account names. Keep routing tied to each directory.
-    private static let preferredIDs = ["edge:Default", "chrome:Default"]
+    private static let preferredIDs = ["edge:Default", "chrome:Default", "chrome:Profile 7", "chrome:Profile 3", "chrome:Profile 6", "chrome:Profile 4"]
+    private static let lastIDs = ["chrome:Profile 2"]
 
     static func ordered(_ profiles: [BrowserProfile]) -> [BrowserProfile] {
-        preferredIDs.compactMap { id in profiles.first { $0.id == id } } +
-        profiles.filter { !preferredIDs.contains($0.id) }
+        let pinned = preferredIDs + lastIDs
+        return preferredIDs.compactMap { id in profiles.first { $0.id == id } } +
+            profiles.filter { !pinned.contains($0.id) } +
+            lastIDs.compactMap { id in profiles.first { $0.id == id } }
+    }
+}
+
+enum ChooserDestination: Equatable {
+    case notion
+    case browser(BrowserProfile)
+
+    var displayName: String {
+        switch self {
+        case .notion: "Notion"
+        case .browser(let profile): profile.displayName
+        }
+    }
+}
+
+enum DestinationPresentation {
+    private static let notionHosts: Set<String> = ["app.notion.com", "www.notion.com", "notion.so", "www.notion.so"]
+
+    static func isNotionPage(_ url: URL) -> Bool {
+        guard let host = url.host?.lowercased(), notionHosts.contains(host) else { return false }
+        guard ["http", "https"].contains(url.scheme?.lowercased() ?? "") else { return false }
+        // Page links carry a Notion page ID. Help, login, and marketing pages do not.
+        return url.path.range(of: #"(?:^|[^0-9a-fA-F])(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})(?:$|/)"#, options: .regularExpression) != nil
+    }
+
+    static func destinations(for url: URL, profiles: [BrowserProfile], notionInstalled: Bool) -> [ChooserDestination] {
+        let ordered = ProfilePresentation.ordered(profiles)
+        guard let target = SafeLinkRouting.destination(for: url), isNotionPage(target.url) else {
+            return ordered.map(ChooserDestination.browser)
+        }
+        let joe = ordered.first { $0.id == "chrome:Default" }
+        let browsers = (joe.map { [$0] } ?? []) + ordered.filter { $0.id != "chrome:Default" }
+        return (notionInstalled && !target.isSafeLink ? [.notion] : []) + browsers.map(ChooserDestination.browser)
     }
 }
 
 enum URLRouter {
+    static func validatedIncomingURL(from arguments: [String]) -> URL? {
+        for argument in arguments.dropFirst() {
+            if let url = URL(string: argument), let validated = validatedIncomingURL(url) { return validated }
+            guard !argument.contains("://") else { continue }
+            let path = (argument as NSString).expandingTildeInPath
+            let url = URL(fileURLWithPath: path, relativeTo: URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)).standardizedFileURL
+            if let validated = validatedLocalHTMLURL(url) { return validated }
+        }
+        return nil
+    }
+
+    static func validatedIncomingURL(_ url: URL) -> URL? {
+        if url.isFileURL { return validatedLocalHTMLURL(url) }
+        return validatedWebURL(from: ["BrowserChooser", url.absoluteString])
+    }
+
+    private static func validatedLocalHTMLURL(_ url: URL) -> URL? {
+        guard url.isFileURL, url.host == nil || url.host == "" else { return nil }
+        guard ["html", "htm"].contains(url.pathExtension.lowercased()) else { return nil }
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory), !isDirectory.boolValue else { return nil }
+        return url.standardizedFileURL
+    }
+
     static func validatedWebURL(from arguments: [String]) -> URL? {
         for argument in arguments.dropFirst() {
             guard let url = URL(string: argument),
@@ -98,7 +166,8 @@ enum URLRouter {
     }
 
     static func hostLabel(for url: URL) -> String {
-        url.host(percentEncoded: false) ?? url.absoluteString
+        if url.isFileURL { return url.lastPathComponent }
+        return url.host(percentEncoded: false) ?? url.absoluteString
     }
 }
 

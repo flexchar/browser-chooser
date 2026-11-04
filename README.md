@@ -10,8 +10,11 @@ I've been enjoying prompting my AI agent, Codex, on the side to build small, pra
 
 ## What it does
 
-- Offers local Chrome and Microsoft Edge profiles plus Safari for `http` and `https` links. Custom app schemes stay with their own handlers.
+- Offers local Chrome and Microsoft Edge profiles plus Safari for `http` and `https` links and local HTML files. HTML files always open the chooser, even when their path contains a saved routing domain. Custom app schemes stay with their own handlers.
 - Shows the destination host below the list. Click a row, press `1` to `9`, or press Escape to cancel.
+- Puts Personal Edge first, then JOE, Lumifone, Heat Harmony, PadelYard and LVC Chrome when those profiles are available. Other profiles keep their discovered order, and DS-TTA Chrome goes last.
+- Stays running in the background without a Dock icon, so the chooser opens in about 0.15 s. A pick hands the link straight to the running browser, which comes to the front in about 0.2-0.3 s.
+- For a Notion page link, offers the installed Notion app first, then JOE Chrome and the other browsers. The app uses whichever accounts are signed into Notion. A saved route for that page pauses so you can choose, with a warning in the chooser. Notion's own link setting may still redirect a browser choice into its app.
 - Can send an exact host, a path within it, or a link containing a configured domain straight to a chosen profile. If that profile is unavailable, the chooser opens with a warning.
 - Opens this manual URL window when launched without a link:
 
@@ -27,7 +30,9 @@ For `github.com`, `/acme` matches `/acme` and `/acme/repo`, but not `/acme-other
 
 For broader routing, choose **Domain in URL** in Settings and enter a domain such as `personal.example.com`. It matches that domain or its subdomains when they appear in the link's host, path, query, or an email address in the link. It won't match `notpersonal.example.com` or `personal.example.com.evil.test`. Exact host and path rules take priority. You only save the domain, not the link or email address.
 
-[Microsoft Safe Links](https://learn.microsoft.com/en-us/defender-office-365/safe-links-about) may wrap a web link for checking when you click it. For a recognized HTTPS Safe Link, Browser Chooser checks its embedded HTTP/HTTPS destination against these same routing rules. A wrapped link to `work.example.com` can follow that rule, but the original Safe Link opens in the selected browser, keeping Microsoft's check in the path. Other Outlook links get no special route. Unrecognized wrappers are treated like ordinary links; malformed recognized Safe Links and links without a matching rule open the chooser. There's no catch-all Outlook rule, and the wrapper, email data, and tracking parameters aren't saved or logged.
+For the loosest match, choose **Text anywhere in URL** and enter a word such as `joejuice`. Any link whose decoded text contains it matches, including `joejuice.sharepoint.com`, `joejuice-my.sharepoint.com` and `name@joejuice.com`. Host and Domain in URL rules win over it. On the command line, use `--url-text` instead of `--url-domain`.
+
+[Microsoft Safe Links](https://learn.microsoft.com/en-us/defender-office-365/safe-links-about) may wrap a web link for checking when you click it. For a recognized HTTPS Safe Link, Browser Chooser checks its embedded HTTP/HTTPS destination against these same routing rules. A wrapped link to `work.example.com` can follow that rule, but the original Safe Link opens in the selected browser, keeping Microsoft's check in the path. A wrapped Notion page also opens in a browser, never directly in the Notion app. Other Outlook links get no special route. Unrecognized wrappers are treated like ordinary links; malformed recognized Safe Links and links without a matching rule open the chooser. There's no catch-all Outlook rule, and the wrapper, email data, and tracking parameters aren't saved or logged.
 
 Once you've built the app, there's a command line path too:
 
@@ -37,9 +42,10 @@ APP='build/Browser Chooser.app/Contents/MacOS/BrowserChooser'
 "$APP" --add-rule github.com --path-prefix /acme --profile chrome:Default
 "$APP" --add-rule personal.example.com --url-domain --profile edge:Default
 "$APP" --explain-route https://github.com/acme/repo
+"$APP" --explain-route '/path/to/report.html'
 ```
 
-`--explain-route` is a dry run and doesn't open a browser. `"$APP" --settings` opens Settings.
+`--explain-route` is a dry run and doesn't open a browser. It reports `chooser` for a local HTML file. `"$APP" --settings` opens Settings.
 
 ## Where settings live
 
@@ -80,13 +86,14 @@ To install the signed build in `/Applications` and check link delivery:
 open -a '/Applications/Browser Chooser.app' 'https://example.com'
 ```
 
-The install script registers the app but doesn't make it your default browser. On my Mac, it didn't appear in the System Settings default browser menu. After checking that links reach the installed app, you can set it as the default for `http` and `https` with:
+The install script registers the app but doesn't make it your default browser or HTML opener. On my Mac, it didn't appear in the System Settings default browser menu. After checking that links reach the installed app, you can set it as the default for web links and local HTML files with:
 
 ```sh
 swift scripts/set-default-browser.swift --apply
+swift scripts/set-default-html.swift --apply
 ```
 
-The helper reads back both web handlers. macOS may also change your HTML file opener; if it does, restore your previous app through Finder's **Get Info > Open with > Change All**. The helper doesn't change file or custom-scheme handlers itself.
+The first helper reads back both web handlers. The second sets Browser Chooser as the opener for local HTML files and reads back that association. Neither helper changes custom-scheme handlers.
 
 macOS may ask for **Files & Folders** access to read Chrome and Edge profile names. If the chooser can't read profiles, allow Browser Chooser in **System Settings > Privacy & Security > Files & Folders**, then fully quit and reopen it.
 
