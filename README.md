@@ -13,7 +13,7 @@ I've been enjoying prompting my AI agent, Codex, on the side to build small, pra
 - Offers local Chrome and Microsoft Edge profiles plus Safari for `http` and `https` links and local HTML files. HTML files always open the chooser, even when their path contains a saved routing domain. Custom app schemes stay with their own handlers.
 - Shows the destination host below the list. Click a row, press `1` to `9`, or press Escape to cancel.
 - Puts Personal Edge first, then JOE, Lumifone, Heat Harmony, PadelYard and LVC Chrome when those profiles are available. Other profiles keep their discovered order, and DS-TTA Chrome goes last.
-- Stays running in the background without a Dock icon, so the chooser opens in about 0.15 s. A pick hands the link straight to the running browser, which comes to the front in about 0.2-0.3 s.
+- Stays running in the background without a Dock icon or Cmd-Tab entry, so the chooser opens in about 0.15 s. A pick hands the link straight to the running browser, which comes to the front in about 0.2-0.3 s.
 - For a Notion page link, offers the installed Notion app first, then JOE Chrome and the other browsers. The app uses whichever accounts are signed into Notion. A saved route for that page pauses so you can choose, with a warning in the chooser. Notion's own link setting may still redirect a browser choice into its app.
 - Can send an exact host, a path within it, or a link containing a configured domain straight to a chosen profile. If that profile is unavailable, the chooser opens with a warning.
 - Opens this manual URL window when launched without a link:

@@ -15,4 +15,4 @@ Lane: 💼
 - Keep the chooser compact and place it beside the mouse pointer on that display, within its visible area. Avoid centering it on the screen.
 - Use a small floating menu with slim profile rows, numbered prefixes, fixed browser and profile columns, browser icons at the far right, and a destination footer. Keep the title bar and large heading out of the chooser.
 - Never remove files with `rm`. Move deletions to macOS Trash with `/usr/bin/trash`.
-- The app stays resident as an accessory app with Automatic Termination disabled; a cold launch per link costs about 0.5 s. Hand a link to a running Chrome or Edge by running its own binary with `--profile-directory`, never `open -n`, which sometimes stalls for seconds.
+- The app stays resident as an `LSUIElement` agent (no Dock or Cmd-Tab entry) with Automatic Termination disabled; a cold launch per link costs about 0.5 s. Hand a link to a running Chrome or Edge by running its own binary with `--profile-directory`, never `open -n`, which sometimes stalls for seconds.
