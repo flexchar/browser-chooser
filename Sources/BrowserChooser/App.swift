@@ -4,11 +4,129 @@ import Foundation
 @main
 struct BrowserChooserMain {
     @MainActor static func main() {
+        if let exitCode = CLIHandler.runIfCLI(
+            arguments: CommandLine.arguments,
+            ruleStore: RoutingRuleStore(),
+            profileCache: ProfileCache(),
+            timer: .shared
+        ) {
+            exit(exitCode)
+        }
         let application = NSApplication.shared
         let delegate = AppDelegate()
         application.delegate = delegate
         application.run()
         withExtendedLifetime(delegate) {}
+    }
+}
+
+@MainActor
+enum CLIHandler {
+    static func runIfCLI(
+        arguments: [String],
+        ruleStore: RoutingRuleStore,
+        profileCache: ProfileCache,
+        timer: PerfTimer
+    ) -> Int32? {
+        let filteredArgs = arguments.filter { $0 != "--timing" }
+        if let index = filteredArgs.firstIndex(of: "--add-rule") {
+            let tStart = timer.now()
+            guard let request = AddRuleArguments.parse(Array(filteredArgs.dropFirst(index + 1))) else {
+                fputs("Usage: --add-rule HOST [--path-prefix /path | --url-domain] --profile browser:directory\n", stderr)
+                return 2
+            }
+            let profiles = ProfileCatalog.availableProfiles(using: profileCache).snapshot.profiles
+            let tProfiles = timer.now()
+            let requestedRule = RoutingRule(host: request.host, profileID: request.profileID, pathPrefix: request.pathPrefix, matchKind: request.matchKind)
+            guard let profile = RuleRouting.availableProfile(for: requestedRule, profiles: profiles) else {
+                fputs("Unavailable profile\n", stderr)
+                return 2
+            }
+            var rules = ruleStore.load().filter { $0.id != requestedRule.id }
+            rules.append(RoutingRule(host: request.host, profileID: profile.id, pathPrefix: request.pathPrefix, matchKind: request.matchKind))
+            do {
+                try ruleStore.save(rules)
+                let tEnd = timer.now()
+                timer.recordCLI(
+                    command: .addRule,
+                    profilesMs: PerfTimer.ms(from: tStart, to: tProfiles),
+                    rulesMs: PerfTimer.ms(from: tProfiles, to: tEnd),
+                    totalMs: PerfTimer.ms(from: tStart, to: tEnd)
+                )
+                print("Saved \(request.host)\(request.pathPrefix ?? "") → \(profile.id)")
+                return 0
+            } catch {
+                fputs("Cannot save rule: \(error.localizedDescription)\n", stderr)
+                return 2
+            }
+        }
+        if let index = filteredArgs.firstIndex(of: "--explain-route"), filteredArgs.count > index + 1 {
+            let tStart = timer.now()
+            guard let url = URLRouter.validatedIncomingURL(from: ["BrowserChooser", filteredArgs[index + 1]]) else {
+                fputs("Invalid web URL or local HTML file\n", stderr)
+                return 2
+            }
+            let profiles = ProfileCatalog.availableProfiles(using: profileCache).snapshot.profiles
+            let tProfiles = timer.now()
+            let destination = url.isFileURL ? nil : SafeLinkRouting.destination(for: url)
+            let decision = RouteEvaluator.decide(for: url, destination: destination, profiles: profiles, ruleStore: ruleStore)
+            let tRules = timer.now()
+            let label = destination.map { URLRouter.hostLabel(for: $0.url) + ($0.isSafeLink ? " (via Safe Link)" : "") } ?? URLRouter.hostLabel(for: url)
+            print(decision.profile.map { "\(label) → \($0.id)" } ?? "\(label) → chooser\(decision.issue.map { " (\($0))" } ?? "")")
+            let tEnd = timer.now()
+            timer.recordCLI(
+                command: .explainRoute,
+                profilesMs: PerfTimer.ms(from: tStart, to: tProfiles),
+                rulesMs: PerfTimer.ms(from: tProfiles, to: tRules),
+                totalMs: PerfTimer.ms(from: tStart, to: tEnd)
+            )
+            return 0
+        }
+        return nil
+    }
+}
+
+@MainActor
+enum ProfileCatalog {
+    static func availableProfiles(using profileCache: ProfileCache) -> (snapshot: AppDelegate.ProfileSnapshot, allCacheHits: Bool) {
+        var profiles: [BrowserProfile] = []
+        var issues: [String] = []
+        var allHits = true
+        for browser in [BrowserKind.chrome, .edge] {
+            let inspected = profileCache.inspect(browser)
+            allHits = allHits && inspected.cacheHit
+            if let issue = inspected.result.issue { issues.append(issue) }
+            if BrowserLauncher.isAvailable(BrowserProfile(browser: browser, directory: nil, name: browser.displayName)) {
+                profiles += inspected.result.profiles
+            } else {
+                issues.append("\(browser.displayName): app was not found by macOS")
+            }
+        }
+        let safari = BrowserProfile(browser: .safari, directory: nil, name: "Safari")
+        if BrowserLauncher.isAvailable(safari) { profiles.append(safari) }
+        return ((ProfilePresentation.ordered(profiles), issues), allHits)
+    }
+}
+
+enum RouteEvaluator {
+    static func decide(
+        for url: URL,
+        destination: RoutingDestination?,
+        profiles: [BrowserProfile],
+        ruleStore: RoutingRuleStore
+    ) -> (profile: BrowserProfile?, issue: String?) {
+        if url.isFileURL { return (nil, nil) }
+        guard let destination else { return (nil, nil) }
+        // Notion page links need an account choice. A saved browser route would hide that choice.
+        if DestinationPresentation.isNotionPage(destination.url) {
+            let hasSavedRoute = RuleRouting.matchingRule(for: destination.url, in: ruleStore.load()) != nil
+            return (nil, hasSavedRoute ? "Choose Notion or a browser for this page. Its saved route is paused." : nil)
+        }
+        guard let rule = RuleRouting.matchingRule(for: destination.url, in: ruleStore.load()) else { return (nil, nil) }
+        guard let profile = RuleRouting.availableProfile(for: rule, profiles: profiles) else {
+            return (nil, "Saved route unavailable for \(rule.host). Choose a browser or update Settings.")
+        }
+        return (profile, nil)
     }
 }
 
@@ -19,15 +137,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     typealias OpenNotion = @MainActor (URL, @escaping @MainActor (Result<Void, Error>) -> Void) -> Void
     private var pendingURLs = URLQueue()
     private var chooserController: ChooserWindowController?
+    private var reusableChooserController: ChooserWindowController?
     private var entryController: URLEntryWindowController?
     private var settingsController: SettingsWindowController?
     private var launchGate = LaunchRequestGate()
     private let ruleStore: RoutingRuleStore
+    private let profileCache = ProfileCache()
     private let profileProvider: (@MainActor () -> ProfileSnapshot)?
     private let browserOpener: OpenBrowser
     private let notionOpener: OpenNotion
     private let notionAvailable: @MainActor () -> Bool
     private let fallbackObserver: (@MainActor (URL, [String]) -> Void)?
+    private let timer: PerfTimer
     private var automaticURL: URL?
     private var deferredFailure: (url: URL, profiles: [BrowserProfile], issues: [String])?
     private var deferredManualError: Error?
@@ -38,13 +159,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
          browserOpener: @escaping OpenBrowser = BrowserLauncher.open,
          notionOpener: @escaping OpenNotion = NotionLauncher.open,
          notionAvailable: @escaping @MainActor () -> Bool = NotionLauncher.isAvailable,
-         fallbackObserver: (@MainActor (URL, [String]) -> Void)? = nil) {
+         fallbackObserver: (@MainActor (URL, [String]) -> Void)? = nil,
+         timer: PerfTimer = .shared) {
         self.ruleStore = ruleStore
         self.profileProvider = profileProvider
         self.browserOpener = browserOpener
         self.notionOpener = notionOpener
         self.notionAvailable = notionAvailable
         self.fallbackObserver = fallbackObserver
+        self.timer = timer
         super.init()
     }
 
@@ -54,33 +177,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         installMenu()
         let args = CommandLine.arguments
         if args.contains("--settings") { showSettings(); return }
-        if let index = args.firstIndex(of: "--add-rule") {
-            guard let request = AddRuleArguments.parse(Array(args.dropFirst(index + 1))) else {
-                fputs("Usage: --add-rule HOST [--path-prefix /path | --url-domain] --profile browser:directory\n", stderr)
-                exit(2)
-            }
-            let profiles = availableProfiles().profiles
-            let requestedRule = RoutingRule(host: request.host, profileID: request.profileID, pathPrefix: request.pathPrefix, matchKind: request.matchKind)
-            guard let profile = RuleRouting.availableProfile(for: requestedRule, profiles: profiles) else {
-                fputs("Unavailable profile\n", stderr); exit(2)
-            }
-            var rules = ruleStore.load().filter { $0.id != requestedRule.id }
-            rules.append(RoutingRule(host: request.host, profileID: profile.id, pathPrefix: request.pathPrefix, matchKind: request.matchKind))
-            do { try ruleStore.save(rules); print("Saved \(request.host)\(request.pathPrefix ?? "") → \(profile.id)") }
-            catch { fputs("Cannot save rule: \(error.localizedDescription)\n", stderr); exit(2) }
-            NSApp.terminate(nil); return
-        }
-        if let index = args.firstIndex(of: "--explain-route"), args.count > index + 1 {
-            guard let url = URLRouter.validatedIncomingURL(from: ["BrowserChooser", args[index + 1]]) else { fputs("Invalid web URL or local HTML file\n", stderr); exit(2) }
-            let decision = routeDecision(for: url, profiles: availableProfiles().profiles)
-            let destination = SafeLinkRouting.destination(for: url)
-            let label = destination.map { URLRouter.hostLabel(for: $0.url) + ($0.isSafeLink ? " (via Safe Link)" : "") } ?? URLRouter.hostLabel(for: url)
-            print(decision.profile.map { "\(label) → \($0.id)" } ?? "\(label) → chooser\(decision.issue.map { " (\($0))" } ?? "")")
-            NSApp.terminate(nil); return
-        }
-        if let url = URLRouter.validatedIncomingURL(from: CommandLine.arguments) {
+        if let url = URLRouter.validatedIncomingURL(from: args) {
             enqueue(url)
-        } else if !args.contains("--background") {  // The login agent starts it quietly to keep it warm.
+        } else if args.contains("--background") {
+            // The login agent starts it quietly to keep it warm; pre-warm caches and reusable panel offscreen.
+            DispatchQueue.main.async { [weak self] in self?.warmUp() }
+        } else {
             DispatchQueue.main.async { [weak self] in self?.presentEntryIfNeeded() }
         }
     }
@@ -103,6 +205,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if !flag { presentEntryIfNeeded() }
         return false
+    }
+
+    private func warmUp() {
+        guard fallbackObserver == nil,
+              chooserController == nil,
+              entryController == nil,
+              settingsController == nil,
+              automaticURL == nil,
+              pendingURLs.isEmpty else { return }
+
+        let tStart = timer.now()
+        _ = ruleStore.load()
+        let tRules = timer.now()
+        let available = availableProfilesWithMetrics()
+        let tProfiles = timer.now()
+        AppAssetCache.shared.warmUp(
+            bundleIdentifiers: BrowserKind.allCases.map(\.bundleIdentifier) + [NotionLauncher.bundleIdentifier]
+        )
+        if reusableChooserController == nil && !available.snapshot.profiles.isEmpty {
+            reusableChooserController = ChooserWindowController(
+                prewarmedDestinations: available.snapshot.profiles.map(ChooserDestination.browser)
+            )
+        }
+        let tEnd = timer.now()
+        timer.recordWarmup(
+            profilesMs: PerfTimer.ms(from: tRules, to: tProfiles),
+            rulesMs: PerfTimer.ms(from: tStart, to: tRules),
+            uiMs: PerfTimer.ms(from: tProfiles, to: tEnd),
+            totalMs: PerfTimer.ms(from: tStart, to: tEnd),
+            rows: available.snapshot.profiles.count
+        )
     }
 
     private func enqueue(_ url: URL?) {
@@ -141,12 +274,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func presentNextIfNeeded() {
         guard chooserController == nil, automaticURL == nil, settingsController == nil, let url = pendingURLs.dequeue() else { return }
-        let available = availableProfiles()
-        let decision = routeDecision(for: url, profiles: available.profiles)
+        let tStart = timer.now()
+        let available = availableProfilesWithMetrics()
+        let tProfiles = timer.now()
+        let destination = url.isFileURL ? nil : SafeLinkRouting.destination(for: url)
+        let decision = RouteEvaluator.decide(for: url, destination: destination, profiles: available.snapshot.profiles, ruleStore: ruleStore)
+        let tRules = timer.now()
+        let profilesMs = PerfTimer.ms(from: tStart, to: tProfiles)
+        let rulesMs = PerfTimer.ms(from: tProfiles, to: tRules)
+        let cacheState: PerfTimer.CacheState = available.allCacheHits ? .hit : .miss
+
         if let profile = decision.profile {
             automaticURL = url
             let id = UUID()
             guard launchGate.begin(id) else { automaticURL = nil; pendingURLs.enqueue(url); return }
+            timer.recordOpen(
+                mode: .auto,
+                profilesMs: profilesMs,
+                rulesMs: rulesMs,
+                destMs: 0,
+                uiMs: 0,
+                showMs: 0,
+                totalMs: PerfTimer.ms(from: tStart, to: tRules),
+                rows: 0,
+                profileCache: cacheState,
+                panelReuse: .miss
+            )
             browserOpener(url, profile) { [weak self] result in
                 guard let self, self.launchGate.isActive(id), self.automaticURL == url else { return }
                 _ = self.launchGate.finish(id)
@@ -154,29 +307,128 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 switch result {
                 case .success: self.focusHandedToBrowser = true; self.presentNextIfNeeded(); self.hideIfIdle()
                 case .failure(let error):
-                    let issues = available.issues + [error.localizedDescription]
-                    if self.settingsController != nil { self.deferredFailure = (url, available.profiles, issues) }
-                    else { self.presentChooser(url, profiles: available.profiles, issues: issues) }
+                    let issues = available.snapshot.issues + [error.localizedDescription]
+                    if self.settingsController != nil { self.deferredFailure = (url, available.snapshot.profiles, issues) }
+                    else {
+                        self.presentChooser(
+                            url,
+                            profiles: available.snapshot.profiles,
+                            issues: issues,
+                            destination: destination,
+                            alreadyOrdered: self.profileProvider == nil
+                        )
+                    }
                 }
             }
             return
         }
-        presentChooser(url, profiles: available.profiles, issues: available.issues + (decision.issue.map { [$0] } ?? []))
+        presentChooser(
+            url,
+            profiles: available.snapshot.profiles,
+            issues: available.snapshot.issues + (decision.issue.map { [$0] } ?? []),
+            destination: destination,
+            alreadyOrdered: profileProvider == nil,
+            tStart: tStart,
+            profilesMs: profilesMs,
+            rulesMs: rulesMs,
+            profileCache: cacheState
+        )
     }
 
-    private func presentChooser(_ url: URL, profiles: [BrowserProfile], issues: [String]) {
-        if let fallbackObserver { fallbackObserver(url, issues); return }
-        let destinations = DestinationPresentation.destinations(for: url, profiles: profiles, notionInstalled: notionAvailable())
-        guard !destinations.isEmpty else { showNoBrowserError(); return }
-        let controller = ChooserWindowController(
-            url: url, destinations: destinations, issues: issues,
-            settings: { [weak self] in self?.showSettings() },
-            choose: { [weak self] controller, destination in self?.launch(url, in: destination, from: controller) },
-            closed: { [weak self] controller in self?.chooserDidClose(controller) }
+    private func presentChooser(
+        _ url: URL,
+        profiles: [BrowserProfile],
+        issues: [String],
+        destination: RoutingDestination? = nil,
+        alreadyOrdered: Bool = false,
+        tStart: UInt64 = 0,
+        profilesMs: Double = 0,
+        rulesMs: Double = 0,
+        profileCache: PerfTimer.CacheState = .miss
+    ) {
+        let tBegin = tStart == 0 ? timer.now() : tStart
+        let tDestStart = timer.now()
+        if let fallbackObserver {
+            fallbackObserver(url, issues)
+            let tNow = timer.now()
+            timer.recordOpen(
+                mode: .fallback,
+                profilesMs: profilesMs,
+                rulesMs: rulesMs,
+                destMs: PerfTimer.ms(from: tDestStart, to: tNow),
+                uiMs: 0,
+                showMs: 0,
+                totalMs: PerfTimer.ms(from: tBegin, to: tNow),
+                rows: profiles.count,
+                profileCache: profileCache,
+                panelReuse: .miss
+            )
+            return
+        }
+        let resolved = destination ?? SafeLinkRouting.destination(for: url)
+        let destinations = DestinationPresentation.destinations(
+            for: url,
+            profiles: profiles,
+            resolvedDestination: resolved,
+            alreadyOrdered: alreadyOrdered,
+            notionInstalled: notionAvailable
         )
+        let tDestEnd = timer.now()
+        guard !destinations.isEmpty else {
+            timer.recordOpen(
+                mode: .noBrowser,
+                profilesMs: profilesMs,
+                rulesMs: rulesMs,
+                destMs: PerfTimer.ms(from: tDestStart, to: tDestEnd),
+                uiMs: 0,
+                showMs: 0,
+                totalMs: PerfTimer.ms(from: tBegin, to: tDestEnd),
+                rows: 0,
+                profileCache: profileCache,
+                panelReuse: .miss
+            )
+            showNoBrowserError()
+            return
+        }
+
+        let onSettings: @MainActor () -> Void = { [weak self] in self?.showSettings() }
+        let onChoose: @MainActor (ChooserWindowController, ChooserDestination) -> Void = { [weak self] controller, dest in
+            self?.launch(url, in: dest, from: controller)
+        }
+        let onClosed: @MainActor (ChooserWindowController) -> Void = { [weak self] controller in
+            self?.chooserDidClose(controller)
+        }
+
+        let panelReuse: PerfTimer.CacheState
+        let controller: ChooserWindowController
+        if let reusable = reusableChooserController {
+            panelReuse = .hit
+            controller = reusable
+            controller.configure(url: url, destinations: destinations, issues: issues, settings: onSettings, choose: onChoose, closed: onClosed)
+        } else {
+            panelReuse = .miss
+            controller = ChooserWindowController(url: url, destinations: destinations, issues: issues, settings: onSettings, choose: onChoose, closed: onClosed)
+            reusableChooserController = controller
+        }
+        let tUIEnd = timer.now()
+
         chooserController = controller
-        controller.showWindow(nil)
         NSApp.activate(ignoringOtherApps: true)
+        controller.present()
+        let tShowEnd = timer.now()
+
+        timer.recordOpen(
+            mode: .chooser,
+            profilesMs: profilesMs,
+            rulesMs: rulesMs,
+            destMs: PerfTimer.ms(from: tDestStart, to: tDestEnd),
+            uiMs: PerfTimer.ms(from: tDestEnd, to: tUIEnd),
+            showMs: PerfTimer.ms(from: tUIEnd, to: tShowEnd),
+            totalMs: PerfTimer.ms(from: tBegin, to: tShowEnd),
+            rows: destinations.count,
+            profileCache: profileCache,
+            panelReuse: panelReuse
+        )
     }
 
     private func launch(_ url: URL, in destination: ChooserDestination, from controller: ChooserWindowController) {
@@ -186,19 +438,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         let requestID = controller.requestID
+        let tOrderOutStart = timer.now()
         controller.window?.orderOut(nil)  // Feels instant; the window comes back only if the launch fails.
+        LaunchMetrics.pendingOrderOutMs = PerfTimer.ms(from: tOrderOutStart, to: timer.now())
+        defer { LaunchMetrics.pendingOrderOutMs = 0 }
+
         let completion: @MainActor (Result<Void, Error>) -> Void = { [weak self] result in
             guard let self,
                   self.chooserController === controller,
                   self.launchGate.isActive(requestID) else { return }
             switch result {
-            case .success: self.focusHandedToBrowser = true; controller.close()
+            case .success:
+                self.focusHandedToBrowser = true
+                controller.dismiss()
             case .failure(let error):
                 _ = self.launchGate.finish(requestID)
                 controller.finishLaunch()
-                controller.showWindow(nil)
-                if self.settingsController != nil { self.deferredManualError = error }
-                else { self.showLaunchError(error, for: controller) }
+                if self.settingsController != nil {
+                    self.deferredManualError = error
+                } else {
+                    NSApp.activate(ignoringOtherApps: true)
+                    controller.present()
+                    self.showLaunchError(error, for: controller)
+                }
             }
         }
         DestinationLauncher.open(url, in: destination, browserOpener: browserOpener, notionOpener: notionOpener, completion: completion)
@@ -229,51 +491,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if pendingURLs.isEmpty { hideIfIdle() } else { presentNextIfNeeded() }
     }
 
-    private func availableProfiles() -> (profiles: [BrowserProfile], issues: [String]) {
-        if let profileProvider { return profileProvider() }
-        let discovery = ProfileDiscovery()
-        var profiles: [BrowserProfile] = []
-        var issues: [String] = []
-        for browser in [BrowserKind.chrome, .edge] {
-            let result = discovery.inspect(browser)
-            if let issue = result.issue { issues.append(issue) }
-            if BrowserLauncher.isAvailable(BrowserProfile(browser: browser, directory: nil, name: browser.displayName)) { profiles += result.profiles }
-            else { issues.append("\(browser.displayName): app was not found by macOS") }
-        }
-        let safari = BrowserProfile(browser: .safari, directory: nil, name: "Safari")
-        if BrowserLauncher.isAvailable(safari) { profiles.append(safari) }
-        return (ProfilePresentation.ordered(profiles), issues)
-    }
-
-    private func routeDecision(for url: URL, profiles: [BrowserProfile]) -> (profile: BrowserProfile?, issue: String?) {
-        if url.isFileURL { return (nil, nil) }
-        // Notion page links need an account choice. A saved browser route would hide that choice.
-        if let destination = SafeLinkRouting.destination(for: url), DestinationPresentation.isNotionPage(destination.url) {
-            let hasSavedRoute = RuleRouting.matchingRule(for: destination.url, in: ruleStore.load()) != nil
-            return (nil, hasSavedRoute ? "Choose Notion or a browser for this page. Its saved route is paused." : nil)
-        }
-        guard let destination = SafeLinkRouting.destination(for: url),
-              let rule = RuleRouting.matchingRule(for: destination.url, in: ruleStore.load()) else { return (nil, nil) }
-        guard let profile = RuleRouting.availableProfile(for: rule, profiles: profiles) else {
-            return (nil, "Saved route unavailable for \(rule.host). Choose a browser or update Settings.")
-        }
-        return (profile, nil)
+    private func availableProfilesWithMetrics() -> (snapshot: ProfileSnapshot, allCacheHits: Bool) {
+        if let profileProvider { return (profileProvider(), false) }
+        return ProfileCatalog.availableProfiles(using: profileCache)
     }
 
     @objc private func showSettings() {
         if let settingsController { settingsController.showWindow(nil); NSApp.activate(ignoringOtherApps: true); return }
         chooserController?.hideForSettings()
-        let controller = SettingsWindowController(store: ruleStore, profiles: availableProfiles().profiles) { [weak self] in
+        let controller = SettingsWindowController(store: ruleStore, profiles: availableProfilesWithMetrics().snapshot.profiles) { [weak self] in
             guard let self else { return }
             self.settingsController = nil
             if let chooser = self.chooserController {
-                chooser.resumeAfterSettings()
                 NSApp.activate(ignoringOtherApps: true)
+                chooser.resumeAfterSettings()
                 if let error = self.deferredManualError { self.deferredManualError = nil; self.showLaunchError(error, for: chooser) }
             }
             else if let failure = self.deferredFailure {
                 self.deferredFailure = nil
-                self.presentChooser(failure.url, profiles: failure.profiles, issues: failure.issues)
+                self.presentChooser(
+                    failure.url,
+                    profiles: failure.profiles,
+                    issues: failure.issues,
+                    alreadyOrdered: self.profileProvider == nil
+                )
             } else { self.presentNextIfNeeded(); self.hideIfIdle() }
         }
         settingsController = controller
@@ -297,6 +538,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         appItem.submenu = appMenu
         menu.addItem(appItem)
         NSApp.mainMenu = menu
+    }
+}
+
+@MainActor
+private enum LaunchMetrics {
+    static var pendingOrderOutMs: Double = 0
+
+    static func consumeOrderOutMs() -> Double {
+        let value = pendingOrderOutMs
+        pendingOrderOutMs = 0
+        return value
+    }
+}
+
+private final class LaunchTimingState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var afterSpawn: UInt64 = 0
+    private var dispatchMs: Double = 0
+    private var activateMs: Double = 0
+
+    func record(afterSpawn: UInt64, dispatchMs: Double, activateMs: Double) {
+        lock.lock()
+        self.afterSpawn = afterSpawn
+        self.dispatchMs = dispatchMs
+        self.activateMs = activateMs
+        lock.unlock()
+    }
+
+    func snapshot() -> (afterSpawn: UInt64, dispatchMs: Double, activateMs: Double) {
+        lock.lock()
+        let result = (afterSpawn, dispatchMs, activateMs)
+        lock.unlock()
+        return result
     }
 }
 
@@ -325,25 +599,111 @@ enum BrowserLaunchError: LocalizedError {
 
 enum BrowserLauncher {
     @MainActor static func isAvailable(_ profile: BrowserProfile) -> Bool {
-        NSWorkspace.shared.urlForApplication(withBundleIdentifier: profile.browser.bundleIdentifier) != nil
+        AppAssetCache.shared.isAvailable(bundleIdentifier: profile.browser.bundleIdentifier)
     }
 
     @MainActor static func open(_ url: URL, in profile: BrowserProfile, completion: @escaping @MainActor (Result<Void, Error>) -> Void) {
+        let timer = PerfTimer.shared
+        let tStart = timer.now()
+        let orderOutMs = LaunchMetrics.consumeOrderOutMs()
         let bundleID = profile.browser.bundleIdentifier
+
+        if profile.browser == .safari, let safariURL = AppAssetCache.shared.appURL(forBundleIdentifier: bundleID) {
+            let tActStart = timer.now()
+            if #available(macOS 14.0, *) { NSApp.yieldActivation(toApplicationWithBundleIdentifier: bundleID) }
+            let tActEnd = timer.now()
+            let configuration = NSWorkspace.OpenConfiguration()
+            configuration.activates = true
+            let tDispatchEnd = timer.now()
+            NSWorkspace.shared.open([url], withApplicationAt: safariURL, configuration: configuration) { _, error in
+                Task { @MainActor in
+                    let tComplete = timer.now()
+                    timer.recordLaunch(
+                        target: .safariWorkspace,
+                        orderOutMs: orderOutMs,
+                        dispatchMs: PerfTimer.ms(from: tStart, to: tDispatchEnd),
+                        activateMs: PerfTimer.ms(from: tActStart, to: tActEnd),
+                        completeMs: PerfTimer.ms(from: tDispatchEnd, to: tComplete),
+                        totalMs: PerfTimer.ms(from: tStart, to: tComplete),
+                        status: error == nil ? 0 : 1
+                    )
+                    if let error { completion(.failure(error)) }
+                    else { completion(.success(())) }
+                }
+            }
+            return
+        }
+
         let running = profile.browser == .safari ? nil : NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first
         let request = BrowserLaunchRequest(url: url, profile: profile, runningExecutable: running?.executableURL?.path)
-        if #available(macOS 14.0, *) { NSApp.yieldActivation(toApplicationWithBundleIdentifier: bundleID) }
+        let target: PerfTimer.LaunchTarget = profile.browser == .safari ? .safariProcess : (running != nil ? .chromiumRunning : .chromiumCold)
+
+        let tYieldStart = timer.now()
+        if let running {
+            if #available(macOS 14.0, *) { NSApp.yieldActivation(to: running) }
+        } else {
+            if #available(macOS 14.0, *) { NSApp.yieldActivation(toApplicationWithBundleIdentifier: bundleID) }
+        }
+        let yieldMs = PerfTimer.ms(from: tYieldStart, to: timer.now())
+
+        let timingState = LaunchTimingState()
         let task = Process()
         task.executableURL = URL(fileURLWithPath: request.executablePath)
         task.arguments = request.arguments
+        task.standardInput = FileHandle.nullDevice
+        task.standardOutput = FileHandle.nullDevice
+        task.standardError = FileHandle.nullDevice
         task.terminationHandler = { process in
             DispatchQueue.main.async {
-                if process.terminationStatus == 0 { running?.activate(); completion(.success(())) }
-                else { completion(.failure(BrowserLaunchError.exited(process.terminationStatus))) }
+                let tComplete = timer.now()
+                let timings = timingState.snapshot()
+                if process.terminationStatus == 0 {
+                    if let running {
+                        if #available(macOS 14.0, *) { running.activate() }
+                        else { running.activate(options: .activateIgnoringOtherApps) }
+                    }
+                    timer.recordLaunch(
+                        target: target,
+                        orderOutMs: orderOutMs,
+                        dispatchMs: timings.dispatchMs,
+                        activateMs: timings.activateMs,
+                        completeMs: PerfTimer.ms(from: timings.afterSpawn, to: tComplete),
+                        totalMs: PerfTimer.ms(from: tStart, to: tComplete),
+                        status: 0
+                    )
+                    completion(.success(()))
+                } else {
+                    timer.recordLaunch(
+                        target: target,
+                        orderOutMs: orderOutMs,
+                        dispatchMs: timings.dispatchMs,
+                        activateMs: timings.activateMs,
+                        completeMs: PerfTimer.ms(from: timings.afterSpawn, to: tComplete),
+                        totalMs: PerfTimer.ms(from: tStart, to: tComplete),
+                        status: process.terminationStatus
+                    )
+                    completion(.failure(BrowserLaunchError.exited(process.terminationStatus)))
+                }
             }
         }
-        do { try task.run() }
-        catch { completion(.failure(BrowserLaunchError.couldNotStart(error.localizedDescription))) }
+        do {
+            try task.run()
+            let tAfterRun = timer.now()
+            var activateMs = yieldMs
+            if let running {
+                let tActStart = timer.now()
+                if #available(macOS 14.0, *) { running.activate() }
+                else { running.activate(options: .activateIgnoringOtherApps) }
+                activateMs += PerfTimer.ms(from: tActStart, to: timer.now())
+            }
+            timingState.record(
+                afterSpawn: tAfterRun,
+                dispatchMs: PerfTimer.ms(from: tStart, to: tAfterRun),
+                activateMs: activateMs
+            )
+        } catch {
+            completion(.failure(BrowserLaunchError.couldNotStart(error.localizedDescription)))
+        }
     }
 }
 
@@ -361,18 +721,36 @@ enum NotionLauncher {
     static let bundleIdentifier = "notion.id"
 
     @MainActor static func isAvailable() -> Bool {
-        NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleIdentifier) != nil
+        AppAssetCache.shared.isAvailable(bundleIdentifier: bundleIdentifier)
     }
 
     @MainActor static func open(_ url: URL, completion: @escaping @MainActor (Result<Void, Error>) -> Void) {
+        let timer = PerfTimer.shared
+        let tStart = timer.now()
+        let orderOutMs = LaunchMetrics.consumeOrderOutMs()
         guard let request = NotionLaunchRequest(url: url),
-              let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleIdentifier) else {
+              let appURL = AppAssetCache.shared.appURL(forBundleIdentifier: bundleIdentifier) else {
             completion(.failure(BrowserLaunchError.couldNotStart("Notion is unavailable for this link")))
             return
         }
+        let tActStart = timer.now()
+        if #available(macOS 14.0, *) { NSApp.yieldActivation(toApplicationWithBundleIdentifier: bundleIdentifier) }
+        let tActEnd = timer.now()
         let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = true
+        let tDispatchEnd = timer.now()
         NSWorkspace.shared.open([request.url], withApplicationAt: appURL, configuration: configuration) { _, error in
             Task { @MainActor in
+                let tComplete = timer.now()
+                timer.recordLaunch(
+                    target: .notionWorkspace,
+                    orderOutMs: orderOutMs,
+                    dispatchMs: PerfTimer.ms(from: tStart, to: tDispatchEnd),
+                    activateMs: PerfTimer.ms(from: tActStart, to: tActEnd),
+                    completeMs: PerfTimer.ms(from: tDispatchEnd, to: tComplete),
+                    totalMs: PerfTimer.ms(from: tStart, to: tComplete),
+                    status: error == nil ? 0 : 1
+                )
                 if let error { completion(.failure(error)) }
                 else { completion(.success(())) }
             }
