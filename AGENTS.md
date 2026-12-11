@@ -3,7 +3,7 @@
 Lane: 💼
 
 - Personal, independent Swift/AppKit successor inspired by Browserosaurus. Do not copy upstream code or claim this repository is a fork or affiliate.
-- Scope: `http` and `https` links and existing local `.html`/`.htm` files only. Always show the chooser for local HTML, even when its path contains a saved routing domain. Leave custom app schemes to their existing handlers.
+- Scope: `http`, `https`, and `mailto` links and existing local `.html`/`.htm` files only. Always show the chooser for local HTML, even when its path contains a saved routing domain. Always show the mailto chooser for `mailto` links and never let them fall through to browsers. Leave other custom app schemes to their existing handlers.
 - Never change the macOS default browser or register URL handlers without Lukas's explicit request. The local trial runs the app bundle executable directly.
 - Build and verify with `timeout 300 swift test` and `timeout 300 ./scripts/build-app.sh`. Build output under `.build/` and `build/` stays untracked. Run `timeout 300 ./scripts/trial-url.sh` for an approved manual URL trial.
 - Build signing uses an existing, unique valid Apple Development or Developer ID Application identity, or `BROWSER_CHOOSER_SIGN_IDENTITY` when explicitly set. Never add certificate or key material to the repo. Ad-hoc signatures caused macOS Files & Folders grants to fail after rebuilds.

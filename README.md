@@ -10,8 +10,10 @@ I've been enjoying prompting my AI agent, Codex, on the side to build small, pra
 
 ## What it does
 
-- Offers local Chrome and Microsoft Edge profiles plus Safari for `http` and `https` links and local HTML files. HTML files always open the chooser, even when their path contains a saved routing domain. Custom app schemes stay with their own handlers.
-- Shows the destination host below the list. Click a row, press `1` to `9`, or press Escape to cancel.
+- Offers local Chrome and Microsoft Edge profiles plus Safari for `http` and `https` links and local HTML files. HTML files always open the chooser, even when their path contains a saved routing domain. Other custom app schemes stay with their own handlers.
+- Shows the destination host below the list with the registrable domain in bold and the path or query dimmed below it, with the full URL in a tooltip. Wrapped Microsoft Safe Links show the embedded destination marked as wrapped. Click a row, press `1` to `9`, press Return for the highlighted row, or press Escape to cancel.
+- Highlights a suggested profile at the top with a "suggested" marker when built-in keywords match the decoded URL and no routing rule applies. Hints never auto-open, and saved routing rules always win.
+- Handles `mailto:` links with a dedicated chooser beside the pointer: copy the address by default (Return or `1`), or hand the link to installed Proton Mail, Apple Mail, Gmail in Personal Edge, or Outlook. Missing apps are hidden.
 - Puts Personal Edge first, then JOE, Lumifone, Heat Harmony, PadelYard and LVC Chrome when those profiles are available. Other profiles keep their discovered order, and DS-TTA Chrome goes last.
 - Stays running in the background without a Dock icon or Cmd-Tab entry, so the chooser opens in about 0.15 s. A pick hands the link straight to the running browser, which comes to the front in about 0.2-0.3 s.
 - For a Notion page link, offers the installed Notion app first, then JOE Chrome and the other browsers. The app uses whichever accounts are signed into Notion. A saved route for that page pauses so you can choose, with a warning in the chooser. Notion's own link setting may still redirect a browser choice into its app.
@@ -86,14 +88,15 @@ To install the signed build in `/Applications` and check link delivery:
 open -a '/Applications/Browser Chooser.app' 'https://example.com'
 ```
 
-The install script registers the app but doesn't make it your default browser or HTML opener. On my Mac, it didn't appear in the System Settings default browser menu. After checking that links reach the installed app, you can set it as the default for web links and local HTML files with:
+The install script registers the app but doesn't make it your default browser, HTML opener, or mailto handler. On my Mac, it didn't appear in the System Settings default browser menu. After checking that links reach the installed app, you can set it as the default for web links, local HTML files, and `mailto:` links with:
 
 ```sh
 swift scripts/set-default-browser.swift --apply
 swift scripts/set-default-html.swift --apply
+swift scripts/set-default-mailto.swift --apply
 ```
 
-The first helper reads back both web handlers. The second sets Browser Chooser as the opener for local HTML files and reads back that association. Neither helper changes custom-scheme handlers.
+The first helper reads back both web handlers. The second sets Browser Chooser as the opener for local HTML files and reads back that association. The third sets it as the `mailto:` handler (running it without `--apply` only checks the current handler). None of these helpers change other custom-scheme handlers.
 
 To start it quietly at login, so even the first link after a reboot is fast, load the included LaunchAgent. It runs the app with `--background`, which skips the manual URL window:
 
