@@ -1,4 +1,5 @@
 import AppKit
+import CoreServices
 import Foundation
 
 @main
@@ -173,9 +174,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let pasteboardWriter: MailtoLauncher.WritePasteboard
     private let mailtoObserver: (@MainActor (MailtoLink, [MailtoDestination]) -> Void)?
     private let copyFeedbackDelay: TimeInterval
+    private let sourceAppResolver: SourceAppResolver
     private let timer: PerfTimer
     private var automaticURL: URL?
-    private var deferredFailure: (url: URL, profiles: [BrowserProfile], issues: [String])?
+    private var deferredFailure: (url: URL, sourceApp: SourceApp?, profiles: [BrowserProfile], issues: [String])?
     private var deferredManualError: Error?
     private var focusHandedToBrowser = false
 
@@ -190,6 +192,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
          pasteboardWriter: @escaping MailtoLauncher.WritePasteboard = MailtoLauncher.writePasteboard,
          mailtoObserver: (@MainActor (MailtoLink, [MailtoDestination]) -> Void)? = nil,
          copyFeedbackDelay: TimeInterval = 0.25,
+         sourceAppResolver: SourceAppResolver = .live,
          timer: PerfTimer = .shared) {
         self.ruleStore = ruleStore
         self.profileProvider = profileProvider
@@ -202,8 +205,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.pasteboardWriter = pasteboardWriter
         self.mailtoObserver = mailtoObserver
         self.copyFeedbackDelay = copyFeedbackDelay
+        self.sourceAppResolver = sourceAppResolver
         self.timer = timer
         super.init()
+    }
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        NSAppleEventManager.shared().setEventHandler(
+            self,
+            andSelector: #selector(handleGetURLEvent(_:withReplyEvent:)),
+            forEventClass: AEEventClass(kInternetEventClass),
+            andEventID: AEEventID(kAEGetURL)
+        )
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -213,7 +226,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let args = CommandLine.arguments
         if args.contains("--settings") { showSettings(); return }
         if let url = URLRouter.validatedIncomingURL(from: args) {
-            enqueue(url)
+            enqueue(url, sourceApp: nil)
         } else if args.contains("--background") {
             // The login agent starts it quietly to keep it warm; pre-warm caches and reusable panel offscreen.
             DispatchQueue.main.async { [weak self] in self?.warmUp() }
@@ -222,15 +235,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    @objc func handleGetURLEvent(_ event: NSAppleEventDescriptor, withReplyEvent replyEvent: NSAppleEventDescriptor) {
+        guard let rawURL = event.paramDescriptor(forKeyword: AEKeyword(keyDirectObject))?.stringValue,
+              let url = URL(string: rawURL),
+              let validated = URLRouter.validatedIncomingURL(url) else {
+            return
+        }
+        let sourceApp = sourceAppResolver.resolve(from: event)
+        enqueue(validated, sourceApp: sourceApp)
+    }
+
     func application(_ application: NSApplication, open urls: [URL]) {
+        let sourceApp = NSAppleEventManager.shared().currentAppleEvent.flatMap { sourceAppResolver.resolve(from: $0) }
         for url in urls {
-            if let validated = URLRouter.validatedIncomingURL(url) { enqueue(validated) }
+            if let validated = URLRouter.validatedIncomingURL(url) { enqueue(validated, sourceApp: sourceApp) }
         }
     }
 
     func application(_ sender: NSApplication, openFiles filenames: [String]) {
+        let sourceApp = NSAppleEventManager.shared().currentAppleEvent.flatMap { sourceAppResolver.resolve(from: $0) }
         for filename in filenames {
-            if let url = URLRouter.validatedIncomingURL(from: ["BrowserChooser", filename]) { enqueue(url) }
+            if let url = URLRouter.validatedIncomingURL(from: ["BrowserChooser", filename]) { enqueue(url, sourceApp: sourceApp) }
         }
         sender.reply(toOpenOrPrint: .success)
     }
@@ -282,9 +307,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
     }
 
-    private func enqueue(_ url: URL?) {
+    private func enqueue(_ url: URL?, sourceApp: SourceApp? = nil) {
         guard let url else { return }
-        pendingURLs.enqueue(url)
+        pendingURLs.enqueue(url, sourceApp: sourceApp)
         if let entryController { entryController.close() }
         else { presentNextIfNeeded() }
     }
@@ -317,10 +342,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func presentNextIfNeeded() {
-        guard chooserController == nil, automaticURL == nil, settingsController == nil, let url = pendingURLs.dequeue() else { return }
+        guard chooserController == nil, automaticURL == nil, settingsController == nil, let incoming = pendingURLs.dequeueLink() else { return }
+        let url = incoming.url
+        let sourceApp = incoming.sourceApp
         let tStart = timer.now()
         if let mailto = MailtoLink.parse(url) {
-            presentMailtoChooser(mailto, tStart: tStart)
+            presentMailtoChooser(mailto, sourceApp: sourceApp, tStart: tStart)
             return
         }
         let available = availableProfilesWithMetrics()
@@ -335,7 +362,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let profile = decision.profile {
             automaticURL = url
             let id = UUID()
-            guard launchGate.begin(id) else { automaticURL = nil; pendingURLs.enqueue(url); return }
+            guard launchGate.begin(id) else { automaticURL = nil; pendingURLs.enqueue(incoming); return }
             timer.recordOpen(
                 mode: .auto,
                 profilesMs: profilesMs,
@@ -346,7 +373,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 totalMs: PerfTimer.ms(from: tStart, to: tRules),
                 rows: 0,
                 profileCache: cacheState,
-                panelReuse: .miss
+                panelReuse: .miss,
+                sourceApp: sourceApp?.name
             )
             browserOpener(url, profile) { [weak self] result in
                 guard let self, self.launchGate.isActive(id), self.automaticURL == url else { return }
@@ -356,13 +384,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 case .success: self.focusHandedToBrowser = true; self.presentNextIfNeeded(); self.hideIfIdle()
                 case .failure(let error):
                     let issues = available.snapshot.issues + [error.localizedDescription]
-                    if self.settingsController != nil { self.deferredFailure = (url, available.snapshot.profiles, issues) }
+                    if self.settingsController != nil { self.deferredFailure = (url, sourceApp, available.snapshot.profiles, issues) }
                     else {
                         self.presentChooser(
                             url,
                             profiles: available.snapshot.profiles,
                             issues: issues,
                             suggestedProfileID: nil,
+                            sourceApp: sourceApp,
                             destination: destination,
                             alreadyOrdered: self.profileProvider == nil
                         )
@@ -381,6 +410,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             profiles: available.snapshot.profiles,
             issues: available.snapshot.issues + (decision.issue.map { [$0] } ?? []),
             suggestedProfileID: suggestedProfileID,
+            sourceApp: sourceApp,
             destination: destination,
             alreadyOrdered: profileProvider == nil,
             tStart: tStart,
@@ -390,7 +420,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
     }
 
-    private func presentMailtoChooser(_ mailto: MailtoLink, tStart: UInt64 = 0) {
+    private func presentMailtoChooser(_ mailto: MailtoLink, sourceApp: SourceApp? = nil, tStart: UInt64 = 0) {
         let tBegin = tStart == 0 ? timer.now() : tStart
         let tDestStart = timer.now()
         let destinations = MailtoPresentation.destinations(for: mailto, availability: mailtoAvailabilityProvider())
@@ -408,7 +438,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 totalMs: PerfTimer.ms(from: tBegin, to: tNow),
                 rows: destinations.count,
                 profileCache: .hit,
-                panelReuse: .miss
+                panelReuse: .miss,
+                sourceApp: sourceApp?.name
             )
             return
         }
@@ -423,7 +454,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 totalMs: PerfTimer.ms(from: tBegin, to: tDestEnd),
                 rows: 0,
                 profileCache: .hit,
-                panelReuse: .miss
+                panelReuse: .miss,
+                sourceApp: sourceApp?.name
             )
             showNoMailAppError()
             return
@@ -441,10 +473,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let reusable = reusableChooserController {
             panelReuse = .hit
             controller = reusable
-            controller.configure(mailto: mailto, destinations: destinations, choose: onChoose, closed: onClosed)
+            controller.configure(mailto: mailto, destinations: destinations, sourceApp: sourceApp, choose: onChoose, closed: onClosed)
         } else {
             panelReuse = .miss
-            controller = ChooserWindowController(mailto: mailto, destinations: destinations, choose: onChoose, closed: onClosed)
+            controller = ChooserWindowController(mailto: mailto, destinations: destinations, sourceApp: sourceApp, choose: onChoose, closed: onClosed)
             reusableChooserController = controller
         }
         let tUIEnd = timer.now()
@@ -464,7 +496,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             totalMs: PerfTimer.ms(from: tBegin, to: tShowEnd),
             rows: destinations.count,
             profileCache: .hit,
-            panelReuse: panelReuse
+            panelReuse: panelReuse,
+            sourceApp: sourceApp?.name
         )
     }
 
@@ -531,6 +564,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         profiles: [BrowserProfile],
         issues: [String],
         suggestedProfileID: String? = nil,
+        sourceApp: SourceApp? = nil,
         destination: RoutingDestination? = nil,
         alreadyOrdered: Bool = false,
         tStart: UInt64 = 0,
@@ -553,7 +587,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 totalMs: PerfTimer.ms(from: tBegin, to: tNow),
                 rows: profiles.count,
                 profileCache: profileCache,
-                panelReuse: .miss
+                panelReuse: .miss,
+                sourceApp: sourceApp?.name
             )
             return
         }
@@ -578,7 +613,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 totalMs: PerfTimer.ms(from: tBegin, to: tDestEnd),
                 rows: 0,
                 profileCache: profileCache,
-                panelReuse: .miss
+                panelReuse: .miss,
+                sourceApp: sourceApp?.name
             )
             showNoBrowserError()
             return
@@ -609,6 +645,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 destinations: destinations,
                 issues: issues,
                 suggestedProfileID: effectiveSuggestion,
+                sourceApp: sourceApp,
                 settings: onSettings,
                 choose: onChoose,
                 closed: onClosed
@@ -620,6 +657,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 destinations: destinations,
                 issues: issues,
                 suggestedProfileID: effectiveSuggestion,
+                sourceApp: sourceApp,
                 settings: onSettings,
                 choose: onChoose,
                 closed: onClosed
@@ -643,7 +681,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             totalMs: PerfTimer.ms(from: tBegin, to: tShowEnd),
             rows: destinations.count,
             profileCache: profileCache,
-            panelReuse: panelReuse
+            panelReuse: panelReuse,
+            sourceApp: sourceApp?.name
         )
     }
 
@@ -740,6 +779,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     profiles: failure.profiles,
                     issues: failure.issues,
                     suggestedProfileID: nil,
+                    sourceApp: failure.sourceApp,
                     alreadyOrdered: self.profileProvider == nil
                 )
             } else { self.presentNextIfNeeded(); self.hideIfIdle() }

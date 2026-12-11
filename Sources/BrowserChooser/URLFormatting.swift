@@ -8,16 +8,24 @@ struct HostDisplayParts: Equatable, Sendable {
     var fullText: String { prefix + registrableDomain + suffix }
 }
 
-struct FooterDisplay: Equatable, Sendable {
+struct HeaderDisplay: Equatable, Sendable {
     enum Primary: Equatable, Sendable {
         case host(HostDisplayParts)
+        case recipients(displayed: String, overflowCount: Int)
         case plain(String)
 
         var text: String {
             switch self {
             case .host(let parts): parts.fullText
+            case .recipients(let displayed, let overflowCount):
+                overflowCount > 0 ? "\(displayed) +\(overflowCount)" : displayed
             case .plain(let value): value
             }
+        }
+
+        var isHostStyle: Bool {
+            if case .host = self { return true }
+            return false
         }
     }
 
@@ -59,19 +67,45 @@ enum URLDisplayFormatter {
         return HostDisplayParts(prefix: prefix, registrableDomain: registrable, suffix: portSuffix)
     }
 
-    static func footer(for url: URL, issues: [String] = []) -> FooterDisplay {
+    static func formatRecipients(
+        _ recipients: [String],
+        maxVisible: Int = 2,
+        maxLength: Int = 30
+    ) -> (displayed: String, overflowCount: Int) {
+        guard let first = recipients.first else {
+            return ("", 0)
+        }
+        guard recipients.count > 1, maxVisible > 1 else {
+            return (first, max(0, recipients.count - 1))
+        }
+        var shown = [first]
+        let limit = min(recipients.count, maxVisible)
+        for index in 1..<limit {
+            let candidate = (shown + [recipients[index]]).joined(separator: ", ")
+            let remainingAfter = recipients.count - (shown.count + 1)
+            let suffixLength = remainingAfter > 0 ? " +\(remainingAfter)".count : 0
+            if candidate.count + suffixLength <= maxLength {
+                shown.append(recipients[index])
+            } else {
+                break
+            }
+        }
+        return (shown.joined(separator: ", "), recipients.count - shown.count)
+    }
+
+    static func header(for url: URL, issues: [String] = []) -> HeaderDisplay {
         if url.isFileURL {
             let parentPath = (url.deletingLastPathComponent().path as NSString).abbreviatingWithTildeInPath
             let detail = parentPath.isEmpty ? nil : parentPath
             let tooltip = ([url.path] + issues).joined(separator: "\n")
-            return FooterDisplay(primary: .plain(url.lastPathComponent), detail: detail, isWrapped: false, tooltip: tooltip)
+            return HeaderDisplay(primary: .plain(url.lastPathComponent), detail: detail, isWrapped: false, tooltip: tooltip)
         }
 
         let safeLink = SafeLinkRouting.destination(for: url)
         let displayURL = safeLink?.url ?? url
         let isWrapped = safeLink?.isSafeLink ?? false
 
-        let primary: FooterDisplay.Primary
+        let primary: HeaderDisplay.Primary
         if let rawHost = displayURL.host(percentEncoded: false), !rawHost.isEmpty {
             let port = nonDefaultPort(for: displayURL)
             primary = .host(splitHost(rawHost, port: port))
@@ -79,13 +113,7 @@ enum URLDisplayFormatter {
             primary = .plain(URLRouter.hostLabel(for: displayURL))
         }
 
-        let pathAndQuery = formattedPathAndQuery(for: displayURL)
-        let detail: String?
-        if isWrapped {
-            detail = pathAndQuery.map { "wrapped · \($0)" } ?? "wrapped (Safe Link)"
-        } else {
-            detail = pathAndQuery
-        }
+        let detail = formattedPathAndQuery(for: displayURL)
 
         var tooltipLines: [String] = []
         if isWrapped {
@@ -96,11 +124,18 @@ enum URLDisplayFormatter {
         }
         tooltipLines.append(contentsOf: issues)
 
-        return FooterDisplay(primary: primary, detail: detail, isWrapped: isWrapped, tooltip: tooltipLines.joined(separator: "\n"))
+        return HeaderDisplay(primary: primary, detail: detail, isWrapped: isWrapped, tooltip: tooltipLines.joined(separator: "\n"))
     }
 
-    static func footer(for mailto: MailtoLink) -> FooterDisplay {
-        let primaryText = mailto.to.isEmpty ? "(no recipient)" : mailto.to.joined(separator: ", ")
+    static func header(for mailto: MailtoLink) -> HeaderDisplay {
+        let primary: HeaderDisplay.Primary
+        if mailto.to.isEmpty {
+            primary = .plain("(no recipient)")
+        } else {
+            let formatted = formatRecipients(mailto.to)
+            primary = .recipients(displayed: formatted.displayed, overflowCount: formatted.overflowCount)
+        }
+
         let detail = mailto.subject?.trimmingCharacters(in: .whitespacesAndNewlines)
         let nonEmptyDetail = (detail?.isEmpty == false) ? detail : nil
 
@@ -111,7 +146,7 @@ enum URLDisplayFormatter {
         if let nonEmptyDetail { tooltipLines.append("Subject: \(nonEmptyDetail)") }
         if tooltipLines.isEmpty { tooltipLines.append(mailto.originalURL.absoluteString) }
 
-        return FooterDisplay(primary: .plain(primaryText), detail: nonEmptyDetail, isWrapped: false, tooltip: tooltipLines.joined(separator: "\n"))
+        return HeaderDisplay(primary: primary, detail: nonEmptyDetail, isWrapped: false, tooltip: tooltipLines.joined(separator: "\n"))
     }
 
     private static func formattedPathAndQuery(for url: URL) -> String? {

@@ -18,16 +18,18 @@ final class ChooserWindowController: NSWindowController {
         destinations: [ChooserDestination],
         issues: [String],
         suggestedProfileID: String? = nil,
+        sourceApp: SourceApp? = nil,
         settings: @escaping @MainActor () -> Void = {},
         choose: @escaping @MainActor (ChooserWindowController, ChooserDestination) -> Void,
         closed: @escaping @MainActor (ChooserWindowController) -> Void
     ) {
         let rows = Self.browserRowItems(for: destinations, suggestedProfileID: suggestedProfileID)
-        let footer = URLDisplayFormatter.footer(for: url, issues: issues)
+        let header = URLDisplayFormatter.header(for: url, issues: issues)
         self.init(
             title: "Choose a browser",
             rows: rows,
-            footer: footer,
+            header: header,
+            sourceApp: sourceApp,
             issues: issues,
             showSettingsButton: true,
             isPresented: true,
@@ -43,15 +45,17 @@ final class ChooserWindowController: NSWindowController {
     convenience init(
         mailto: MailtoLink,
         destinations: [MailtoDestination],
+        sourceApp: SourceApp? = nil,
         choose: @escaping @MainActor (ChooserWindowController, MailtoDestination) -> Void,
         closed: @escaping @MainActor (ChooserWindowController) -> Void
     ) {
         let rows = destinations.map(ChooserRowItem.mailto)
-        let footer = URLDisplayFormatter.footer(for: mailto)
+        let header = URLDisplayFormatter.header(for: mailto)
         self.init(
             title: "Choose an email action",
             rows: rows,
-            footer: footer,
+            header: header,
+            sourceApp: sourceApp,
             issues: [],
             showSettingsButton: false,
             isPresented: true,
@@ -67,11 +71,12 @@ final class ChooserWindowController: NSWindowController {
     convenience init(prewarmedDestinations destinations: [ChooserDestination]) {
         let placeholderURL = URL(string: "https://example.com")!
         let rows = Self.browserRowItems(for: destinations, suggestedProfileID: nil)
-        let footer = URLDisplayFormatter.footer(for: placeholderURL, issues: [])
+        let header = URLDisplayFormatter.header(for: placeholderURL, issues: [])
         self.init(
             title: "Choose a browser",
             rows: rows,
-            footer: footer,
+            header: header,
+            sourceApp: nil,
             issues: [],
             showSettingsButton: true,
             isPresented: false,
@@ -85,7 +90,8 @@ final class ChooserWindowController: NSWindowController {
     private init(
         title: String,
         rows: [ChooserRowItem],
-        footer: FooterDisplay,
+        header: HeaderDisplay,
+        sourceApp: SourceApp?,
         issues: [String],
         showSettingsButton: Bool,
         isPresented: Bool,
@@ -97,16 +103,22 @@ final class ChooserWindowController: NSWindowController {
         self.closed = closed
         self.settings = settings
         self.isPresented = isPresented
-        self.lastContentSize = ChooserView.contentSize(for: rows.count, hasDetailFooter: footer.hasDetailLine)
+        self.lastContentSize = .zero
 
-        let window = ChooserPanel(contentRect: .zero, styleMask: .borderless, backing: .buffered, defer: false)
+        let window = ChooserPanel(
+            contentRect: NSRect(x: 0, y: 0, width: ChooserView.width, height: 240),
+            styleMask: .borderless,
+            backing: .buffered,
+            defer: false
+        )
         window.title = title
 
         var onSettings: (@MainActor () -> Void)?
         var onSelectIndex: (@MainActor (Int) -> Void)?
         let viewController = ChooserView(
             rows: rows,
-            footer: footer,
+            header: header,
+            sourceApp: sourceApp,
             issues: issues,
             showSettingsButton: showSettingsButton,
             settings: { onSettings?() },
@@ -125,7 +137,9 @@ final class ChooserWindowController: NSWindowController {
 
         window.delegate = self
         window.contentViewController = viewController
-        window.setContentSize(lastContentSize)
+        let initialSize = viewController.contentSize(forRowCount: rows.count)
+        self.lastContentSize = initialSize
+        window.setContentSize(initialSize)
         if isPresented {
             updateFrameNearPointer(sizeChanged: false)
         }
@@ -138,16 +152,18 @@ final class ChooserWindowController: NSWindowController {
         destinations: [ChooserDestination],
         issues: [String],
         suggestedProfileID: String? = nil,
+        sourceApp: SourceApp? = nil,
         settings: @escaping @MainActor () -> Void = {},
         choose: @escaping @MainActor (ChooserWindowController, ChooserDestination) -> Void,
         closed: @escaping @MainActor (ChooserWindowController) -> Void
     ) {
         let rows = Self.browserRowItems(for: destinations, suggestedProfileID: suggestedProfileID)
-        let footer = URLDisplayFormatter.footer(for: url, issues: issues)
+        let header = URLDisplayFormatter.header(for: url, issues: issues)
         configure(
             title: "Choose a browser",
             rows: rows,
-            footer: footer,
+            header: header,
+            sourceApp: sourceApp,
             issues: issues,
             showSettingsButton: true,
             settings: settings,
@@ -162,15 +178,17 @@ final class ChooserWindowController: NSWindowController {
     func configure(
         mailto: MailtoLink,
         destinations: [MailtoDestination],
+        sourceApp: SourceApp? = nil,
         choose: @escaping @MainActor (ChooserWindowController, MailtoDestination) -> Void,
         closed: @escaping @MainActor (ChooserWindowController) -> Void
     ) {
         let rows = destinations.map(ChooserRowItem.mailto)
-        let footer = URLDisplayFormatter.footer(for: mailto)
+        let header = URLDisplayFormatter.header(for: mailto)
         configure(
             title: "Choose an email action",
             rows: rows,
-            footer: footer,
+            header: header,
+            sourceApp: sourceApp,
             issues: [],
             showSettingsButton: false,
             settings: {},
@@ -185,7 +203,8 @@ final class ChooserWindowController: NSWindowController {
     private func configure(
         title: String,
         rows: [ChooserRowItem],
-        footer: FooterDisplay,
+        header: HeaderDisplay,
+        sourceApp: SourceApp?,
         issues: [String],
         showSettingsButton: Bool,
         settings: @escaping @MainActor () -> Void,
@@ -201,9 +220,15 @@ final class ChooserWindowController: NSWindowController {
         self.closed = closed
         window?.title = title
 
-        chooserView.configure(rows: rows, footer: footer, issues: issues, showSettingsButton: showSettingsButton)
+        chooserView.configure(
+            rows: rows,
+            header: header,
+            sourceApp: sourceApp,
+            issues: issues,
+            showSettingsButton: showSettingsButton
+        )
 
-        let newSize = ChooserView.contentSize(for: rows.count, hasDetailFooter: footer.hasDetailLine)
+        let newSize = chooserView.contentSize(forRowCount: rows.count)
         let sizeChanged = newSize != lastContentSize
         if sizeChanged {
             window?.setContentSize(newSize)
@@ -292,6 +317,7 @@ private final class ChooserPanel: NSPanel {
         super.init(contentRect: contentRect, styleMask: style, backing: bufferingType, defer: flag)
         isFloatingPanel = true
         level = .floating
+        appearance = NSAppearance(named: .darkAqua)
         isOpaque = false
         backgroundColor = .clear
         hasShadow = true
@@ -330,16 +356,20 @@ extension ChooserWindowController: NSWindowDelegate {
 
 @MainActor
 final class ChooserView: NSViewController {
-    static let width: CGFloat = 296
+    static let width: CGFloat = 380
     static let rowHeight: CGFloat = 32
-    static let footerHeight: CGFloat = 29
-    static let twoLineFooterHeight: CGFloat = 44
     static let listPadding: CGFloat = 12
+    static let dividerHeight: CGFloat = 1
+    static let headerHorizontalInset: CGFloat = 16
+    static let headerTopPadding: CGFloat = 13
+    static let headerBottomPadding: CGFloat = 12
+    static let headerStackSpacing: CGFloat = 4
+    static let settingsReservedWidth: CGFloat = 30
+    static let detailFont = NSFont.systemFont(ofSize: 13, weight: .regular)
+    static let warningFont = NSFont.systemFont(ofSize: 11.5, weight: .regular)
 
-    static func contentSize(for profileCount: Int, hasDetailFooter: Bool = false) -> NSSize {
-        let footer = hasDetailFooter ? twoLineFooterHeight : footerHeight
-        return NSSize(width: width, height: CGFloat(min(profileCount, 7)) * rowHeight + listPadding + footer)
-    }
+    private static let detailContentWidth: CGFloat = width - 2 * headerHorizontalInset
+    private static let warningContentWidth: CGFloat = width - 2 * headerHorizontalInset - 16
 
     private var rowItems: [ChooserRowItem] = []
     private var rowCount: Int { rowItems.count }
@@ -352,37 +382,56 @@ final class ChooserView: NSViewController {
     private var activeWidthConstraints: [ObjectIdentifier: NSLayoutConstraint] = [:]
     private var selectedIndex = 0
     private var hasCopiedFeedback = false
-    private var lastFooter: FooterDisplay?
-    private var isShowingDetail = false
 
-    private let list = FlippedStackView()
-    private let scroll = NSScrollView()
-    private let footerContainer = NSView()
+    private var hasConfiguredHeader = false
+    private var lastHeader: HeaderDisplay?
+    private var lastSourceApp: SourceApp?
+    private var lastIssues: [String]?
+    private var lastShowSettingsButton: Bool?
+    private var cachedHeaderHeight: CGFloat = 52
+
+    private let headerContainer = NSView()
+    private let headerStack = NSStackView()
+    private let sourceRow = NSStackView()
+    private let sourceIconView = NSImageView()
+    private let sourceLabel = NSTextField(labelWithString: "")
     private let primaryLabel = NSTextField(labelWithString: "")
-    private let detailLabel = NSTextField(labelWithString: "")
-    private let warning = NSTextField(labelWithString: "⚠")
+    private let detailLabel = NSTextField(wrappingLabelWithString: "")
+    private let safeLinkPill = NSView()
+    private let safeLinkLabel = NSTextField(labelWithString: "wrapped by Safe Links")
+    private let warningBanner = NSView()
+    private let warningLabel = NSTextField(wrappingLabelWithString: "")
+
     private lazy var settingsButton: NSButton = {
-        let button = NSButton(title: "⚙", target: self, action: #selector(openSettings))
+        let button = NSButton(title: "", target: self, action: #selector(openSettings))
         button.isBordered = false
-        button.font = .systemFont(ofSize: 15)
+        button.imagePosition = .imageOnly
+        if let icon = AppAssetCache.shared.settingsIcon {
+            button.image = icon
+            button.contentTintColor = NSColor(calibratedWhite: 0.62, alpha: 1)
+        } else {
+            button.title = "⚙"
+            button.imagePosition = .noImage
+            button.font = .systemFont(ofSize: 15)
+        }
+        button.identifier = NSUserInterfaceItemIdentifier("settings-button")
         button.toolTip = "Routing settings"
         button.setAccessibilityLabel("Routing settings")
         button.translatesAutoresizingMaskIntoConstraints = false
         return button
     }()
 
-    private var footerHeightConstraint: NSLayoutConstraint!
-    private var primaryLeadingConstraint: NSLayoutConstraint!
-    private var primaryTrailingConstraint: NSLayoutConstraint!
-    private var primaryCenterYConstraint: NSLayoutConstraint!
-    private var primaryTopConstraint: NSLayoutConstraint!
-    private var detailTopConstraint: NSLayoutConstraint!
-    private var detailLeadingConstraint: NSLayoutConstraint!
-    private var detailTrailingConstraint: NSLayoutConstraint!
+    private let divider = NSView()
+    private let list = FlippedStackView()
+    private let scroll = NSScrollView()
+
+    private var primaryWidthConstraint: NSLayoutConstraint!
+    private var sourceRowMaxWidthConstraint: NSLayoutConstraint!
 
     fileprivate init(
         rows: [ChooserRowItem],
-        footer: FooterDisplay,
+        header: HeaderDisplay,
+        sourceApp: SourceApp?,
         issues: [String],
         showSettingsButton: Bool,
         settings: @escaping @MainActor () -> Void,
@@ -392,13 +441,131 @@ final class ChooserView: NSViewController {
         self.settings = settings
         super.init(nibName: nil, bundle: nil)
 
-        let background = NSView()
+        let background = NSView(frame: NSRect(x: 0, y: 0, width: Self.width, height: 240))
         background.wantsLayer = true
         background.layer?.cornerRadius = 13
         background.layer?.masksToBounds = true
         background.layer?.backgroundColor = NSColor(calibratedWhite: 0.16, alpha: 0.98).cgColor
         view = background
 
+        // Header container
+        headerContainer.wantsLayer = true
+        headerContainer.layer?.backgroundColor = NSColor(calibratedWhite: 1, alpha: 0.03).cgColor
+        headerContainer.identifier = NSUserInterfaceItemIdentifier("chooser-header")
+        headerContainer.translatesAutoresizingMaskIntoConstraints = false
+        background.addSubview(headerContainer)
+
+        headerStack.orientation = .vertical
+        headerStack.alignment = .leading
+        headerStack.spacing = Self.headerStackSpacing
+        headerStack.detachesHiddenViews = true
+        headerStack.translatesAutoresizingMaskIntoConstraints = false
+        headerContainer.addSubview(headerStack)
+
+        // Source app row ("from Outlook" with small icon)
+        sourceRow.orientation = .horizontal
+        sourceRow.alignment = .centerY
+        sourceRow.spacing = 5
+        sourceRow.detachesHiddenViews = true
+        sourceRow.identifier = NSUserInterfaceItemIdentifier("header-source-row")
+        sourceRow.translatesAutoresizingMaskIntoConstraints = false
+
+        sourceIconView.imageScaling = .scaleProportionallyDown
+        sourceIconView.identifier = NSUserInterfaceItemIdentifier("header-source-icon")
+        sourceIconView.translatesAutoresizingMaskIntoConstraints = false
+
+        sourceLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
+        sourceLabel.textColor = NSColor(calibratedWhite: 0.60, alpha: 1)
+        sourceLabel.alignment = .left
+        sourceLabel.lineBreakMode = .byTruncatingTail
+        sourceLabel.maximumNumberOfLines = 1
+        sourceLabel.identifier = NSUserInterfaceItemIdentifier("header-source-app")
+        sourceLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        sourceLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        sourceRow.addArrangedSubview(sourceIconView)
+        sourceRow.addArrangedSubview(sourceLabel)
+        sourceRow.isHidden = true
+        sourceIconView.isHidden = true
+
+        // Primary headline (domain / email address / filename)
+        primaryLabel.alignment = .left
+        primaryLabel.maximumNumberOfLines = 1
+        primaryLabel.cell?.usesSingleLineMode = true
+        primaryLabel.identifier = NSUserInterfaceItemIdentifier("header-primary")
+        primaryLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        primaryLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        // Detail line (path/query or email subject, ~13pt secondary, middle-truncated, max 2 lines)
+        detailLabel.font = Self.detailFont
+        detailLabel.textColor = NSColor(calibratedWhite: 0.64, alpha: 1)
+        detailLabel.alignment = .left
+        detailLabel.lineBreakMode = .byTruncatingMiddle
+        detailLabel.maximumNumberOfLines = 2
+        detailLabel.cell?.wraps = true
+        detailLabel.cell?.usesSingleLineMode = false
+        detailLabel.cell?.truncatesLastVisibleLine = true
+        detailLabel.preferredMaxLayoutWidth = Self.detailContentWidth
+        detailLabel.identifier = NSUserInterfaceItemIdentifier("header-detail")
+        detailLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        detailLabel.translatesAutoresizingMaskIntoConstraints = false
+        detailLabel.isHidden = true
+
+        // Safe Link pill ("wrapped by Safe Links")
+        safeLinkPill.wantsLayer = true
+        safeLinkPill.layer?.cornerRadius = 5
+        safeLinkPill.layer?.backgroundColor = NSColor(calibratedRed: 0.96, green: 0.68, blue: 0.20, alpha: 0.16).cgColor
+        safeLinkPill.identifier = NSUserInterfaceItemIdentifier("header-safe-link-pill")
+        safeLinkPill.translatesAutoresizingMaskIntoConstraints = false
+
+        safeLinkLabel.font = .systemFont(ofSize: 10.5, weight: .medium)
+        safeLinkLabel.textColor = NSColor(calibratedRed: 0.98, green: 0.78, blue: 0.38, alpha: 1)
+        safeLinkLabel.alignment = .left
+        safeLinkLabel.identifier = NSUserInterfaceItemIdentifier("header-safe-link-tag")
+        safeLinkLabel.translatesAutoresizingMaskIntoConstraints = false
+        safeLinkPill.addSubview(safeLinkLabel)
+        safeLinkPill.isHidden = true
+
+        // Warning banner under header content
+        warningBanner.wantsLayer = true
+        warningBanner.layer?.cornerRadius = 6
+        warningBanner.layer?.backgroundColor = NSColor.systemYellow.withAlphaComponent(0.12).cgColor
+        warningBanner.identifier = NSUserInterfaceItemIdentifier("header-warning-banner")
+        warningBanner.translatesAutoresizingMaskIntoConstraints = false
+
+        warningLabel.font = Self.warningFont
+        warningLabel.textColor = .systemYellow
+        warningLabel.alignment = .left
+        warningLabel.lineBreakMode = .byTruncatingTail
+        warningLabel.maximumNumberOfLines = 2
+        warningLabel.cell?.wraps = true
+        warningLabel.cell?.usesSingleLineMode = false
+        warningLabel.cell?.truncatesLastVisibleLine = true
+        warningLabel.preferredMaxLayoutWidth = Self.warningContentWidth
+        warningLabel.identifier = NSUserInterfaceItemIdentifier("header-warning")
+        warningLabel.translatesAutoresizingMaskIntoConstraints = false
+        warningBanner.addSubview(warningLabel)
+        warningBanner.isHidden = true
+
+        headerStack.addArrangedSubview(sourceRow)
+        headerStack.addArrangedSubview(primaryLabel)
+        headerStack.addArrangedSubview(detailLabel)
+        headerStack.addArrangedSubview(safeLinkPill)
+        headerStack.addArrangedSubview(warningBanner)
+        headerStack.setCustomSpacing(5, after: sourceRow)
+        headerStack.setCustomSpacing(1, after: primaryLabel)
+        headerStack.setCustomSpacing(6, after: detailLabel)
+        headerStack.setCustomSpacing(6, after: safeLinkPill)
+
+        headerContainer.addSubview(settingsButton)
+
+        // Divider between header and rows
+        divider.wantsLayer = true
+        divider.layer?.backgroundColor = NSColor(calibratedWhite: 1, alpha: 0.10).cgColor
+        divider.translatesAutoresizingMaskIntoConstraints = false
+        background.addSubview(divider)
+
+        // Rows list
         list.orientation = .vertical
         list.alignment = .leading
         list.spacing = 0
@@ -412,79 +579,82 @@ final class ChooserView: NSViewController {
         scroll.documentView = list
         background.addSubview(scroll)
 
-        let divider = NSView()
-        divider.wantsLayer = true
-        divider.layer?.backgroundColor = NSColor(calibratedWhite: 1, alpha: 0.10).cgColor
-        divider.translatesAutoresizingMaskIntoConstraints = false
-        background.addSubview(divider)
-
-        footerContainer.translatesAutoresizingMaskIntoConstraints = false
-        background.addSubview(footerContainer)
-
-        primaryLabel.alignment = .center
-        primaryLabel.maximumNumberOfLines = 1
-        primaryLabel.identifier = NSUserInterfaceItemIdentifier("footer-primary")
-        primaryLabel.translatesAutoresizingMaskIntoConstraints = false
-        footerContainer.addSubview(primaryLabel)
-
-        detailLabel.font = .systemFont(ofSize: 10, weight: .regular)
-        detailLabel.textColor = NSColor(calibratedWhite: 0.56, alpha: 1)
-        detailLabel.alignment = .center
-        detailLabel.lineBreakMode = .byTruncatingMiddle
-        detailLabel.maximumNumberOfLines = 1
-        detailLabel.identifier = NSUserInterfaceItemIdentifier("footer-detail")
-        detailLabel.translatesAutoresizingMaskIntoConstraints = false
-
-        warning.font = .systemFont(ofSize: 11)
-        warning.textColor = .systemYellow
-        warning.translatesAutoresizingMaskIntoConstraints = false
-        footerContainer.addSubview(warning)
-
-        footerContainer.addSubview(settingsButton)
-
-        let initialInset: CGFloat = (showSettingsButton || !issues.isEmpty) ? 30 : 12
-        footerHeightConstraint = footerContainer.heightAnchor.constraint(
-            equalToConstant: footer.hasDetailLine ? Self.twoLineFooterHeight : Self.footerHeight
+        let initialSettingsInset: CGFloat = showSettingsButton ? -Self.settingsReservedWidth : 0
+        primaryWidthConstraint = primaryLabel.widthAnchor.constraint(
+            equalTo: headerStack.widthAnchor,
+            constant: initialSettingsInset
         )
-        primaryLeadingConstraint = primaryLabel.leadingAnchor.constraint(equalTo: footerContainer.leadingAnchor, constant: initialInset)
-        primaryTrailingConstraint = primaryLabel.trailingAnchor.constraint(equalTo: footerContainer.trailingAnchor, constant: -initialInset)
-        primaryCenterYConstraint = primaryLabel.centerYAnchor.constraint(equalTo: footerContainer.centerYAnchor)
-        primaryTopConstraint = primaryLabel.topAnchor.constraint(equalTo: footerContainer.topAnchor, constant: 6)
-        detailTopConstraint = detailLabel.topAnchor.constraint(equalTo: primaryLabel.bottomAnchor, constant: 2)
-        detailLeadingConstraint = detailLabel.leadingAnchor.constraint(equalTo: footerContainer.leadingAnchor, constant: initialInset)
-        detailTrailingConstraint = detailLabel.trailingAnchor.constraint(equalTo: footerContainer.trailingAnchor, constant: -initialInset)
+        sourceRowMaxWidthConstraint = sourceRow.widthAnchor.constraint(
+            lessThanOrEqualTo: headerStack.widthAnchor,
+            constant: initialSettingsInset
+        )
+
+        let headerWidthConstraint = headerContainer.widthAnchor.constraint(equalToConstant: Self.width)
+        headerWidthConstraint.priority = .defaultHigh
 
         NSLayoutConstraint.activate([
-            scroll.topAnchor.constraint(equalTo: background.topAnchor),
+            headerWidthConstraint,
+            headerContainer.topAnchor.constraint(equalTo: background.topAnchor),
+            headerContainer.leadingAnchor.constraint(equalTo: background.leadingAnchor),
+            headerContainer.trailingAnchor.constraint(equalTo: background.trailingAnchor),
+
+            headerStack.topAnchor.constraint(equalTo: headerContainer.topAnchor, constant: Self.headerTopPadding),
+            headerStack.leadingAnchor.constraint(equalTo: headerContainer.leadingAnchor, constant: Self.headerHorizontalInset),
+            headerStack.trailingAnchor.constraint(equalTo: headerContainer.trailingAnchor, constant: -Self.headerHorizontalInset),
+            headerStack.bottomAnchor.constraint(equalTo: headerContainer.bottomAnchor, constant: -Self.headerBottomPadding),
+
+            sourceIconView.widthAnchor.constraint(equalToConstant: 14),
+            sourceIconView.heightAnchor.constraint(equalToConstant: 14),
+            sourceRowMaxWidthConstraint,
+            primaryWidthConstraint,
+            detailLabel.widthAnchor.constraint(equalTo: headerStack.widthAnchor),
+
+            safeLinkLabel.leadingAnchor.constraint(equalTo: safeLinkPill.leadingAnchor, constant: 7),
+            safeLinkLabel.trailingAnchor.constraint(equalTo: safeLinkPill.trailingAnchor, constant: -7),
+            safeLinkLabel.topAnchor.constraint(equalTo: safeLinkPill.topAnchor, constant: 2),
+            safeLinkLabel.bottomAnchor.constraint(equalTo: safeLinkPill.bottomAnchor, constant: -2),
+
+            warningBanner.widthAnchor.constraint(equalTo: headerStack.widthAnchor),
+            warningLabel.leadingAnchor.constraint(equalTo: warningBanner.leadingAnchor, constant: 8),
+            warningLabel.trailingAnchor.constraint(equalTo: warningBanner.trailingAnchor, constant: -8),
+            warningLabel.topAnchor.constraint(equalTo: warningBanner.topAnchor, constant: 5),
+            warningLabel.bottomAnchor.constraint(equalTo: warningBanner.bottomAnchor, constant: -5),
+
+            settingsButton.topAnchor.constraint(equalTo: headerContainer.topAnchor, constant: 12),
+            settingsButton.trailingAnchor.constraint(equalTo: headerContainer.trailingAnchor, constant: -10),
+            settingsButton.widthAnchor.constraint(equalToConstant: 24),
+            settingsButton.heightAnchor.constraint(equalToConstant: 24),
+
+            divider.topAnchor.constraint(equalTo: headerContainer.bottomAnchor),
+            divider.leadingAnchor.constraint(equalTo: background.leadingAnchor),
+            divider.trailingAnchor.constraint(equalTo: background.trailingAnchor),
+            divider.heightAnchor.constraint(equalToConstant: Self.dividerHeight),
+
+            scroll.topAnchor.constraint(equalTo: divider.bottomAnchor),
             scroll.leadingAnchor.constraint(equalTo: background.leadingAnchor),
             scroll.trailingAnchor.constraint(equalTo: background.trailingAnchor),
-            scroll.bottomAnchor.constraint(equalTo: divider.topAnchor),
-            list.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
-            divider.leadingAnchor.constraint(equalTo: background.leadingAnchor, constant: 7),
-            divider.trailingAnchor.constraint(equalTo: background.trailingAnchor, constant: -7),
-            divider.bottomAnchor.constraint(equalTo: footerContainer.topAnchor),
-            divider.heightAnchor.constraint(equalToConstant: 1),
-            footerContainer.leadingAnchor.constraint(equalTo: background.leadingAnchor),
-            footerContainer.trailingAnchor.constraint(equalTo: background.trailingAnchor),
-            footerContainer.bottomAnchor.constraint(equalTo: background.bottomAnchor),
-            footerHeightConstraint,
-            primaryLeadingConstraint,
-            primaryTrailingConstraint,
-            primaryCenterYConstraint,
-            warning.leadingAnchor.constraint(equalTo: footerContainer.leadingAnchor, constant: 12),
-            warning.centerYAnchor.constraint(equalTo: footerContainer.centerYAnchor),
-            settingsButton.trailingAnchor.constraint(equalTo: footerContainer.trailingAnchor, constant: -8),
-            settingsButton.centerYAnchor.constraint(equalTo: footerContainer.centerYAnchor),
-            settingsButton.widthAnchor.constraint(equalToConstant: 24)
+            scroll.bottomAnchor.constraint(equalTo: background.bottomAnchor),
+            list.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor)
         ])
 
-        configure(rows: rows, footer: footer, issues: issues, showSettingsButton: showSettingsButton)
+        configure(rows: rows, header: header, sourceApp: sourceApp, issues: issues, showSettingsButton: showSettingsButton)
     }
 
     required init?(coder: NSCoder) { nil }
 
-    fileprivate func configure(rows: [ChooserRowItem], footer: FooterDisplay, issues: [String], showSettingsButton: Bool) {
-        updateFooter(footer, issues: issues, showSettingsButton: showSettingsButton)
+    func contentSize(forRowCount count: Int) -> NSSize {
+        let rowsHeight = CGFloat(min(count, 7)) * Self.rowHeight + Self.listPadding
+        return NSSize(width: Self.width, height: cachedHeaderHeight + Self.dividerHeight + rowsHeight)
+    }
+
+    fileprivate func configure(
+        rows: [ChooserRowItem],
+        header: HeaderDisplay,
+        sourceApp: SourceApp?,
+        issues: [String],
+        showSettingsButton: Bool
+    ) {
+        updateHeader(header, sourceApp: sourceApp, issues: issues, showSettingsButton: showSettingsButton)
         scroll.hasVerticalScroller = rows.count > 7
         selectedIndex = 0
 
@@ -527,75 +697,115 @@ final class ChooserView: NSViewController {
         resetScrollToTop()
     }
 
-    private func updateFooter(_ footer: FooterDisplay, issues: [String], showSettingsButton: Bool) {
-        settingsButton.isHidden = !showSettingsButton
-        warning.isHidden = issues.isEmpty
-        warning.toolTip = issues.isEmpty ? nil : issues.joined(separator: "\n")
+    private func updateHeader(
+        _ header: HeaderDisplay,
+        sourceApp: SourceApp?,
+        issues: [String],
+        showSettingsButton: Bool
+    ) {
+        let isFirst = !hasConfiguredHeader
+        let settingsChanged = isFirst || lastShowSettingsButton != showSettingsButton
+        let sourceChanged = isFirst || lastSourceApp != sourceApp
+        let headerChanged = isFirst || lastHeader != header
+        let issuesChanged = isFirst || lastIssues != issues
 
-        let horizontalInset: CGFloat = (showSettingsButton || !issues.isEmpty) ? 30 : 12
-        primaryLeadingConstraint.constant = horizontalInset
-        primaryTrailingConstraint.constant = -horizontalInset
-        detailLeadingConstraint.constant = horizontalInset
-        detailTrailingConstraint.constant = -horizontalInset
-
-        if footer == lastFooter {
+        guard settingsChanged || sourceChanged || headerChanged || issuesChanged else {
             return
         }
-        lastFooter = footer
 
-        footerContainer.toolTip = footer.tooltip
-        primaryLabel.toolTip = footer.tooltip
-        detailLabel.toolTip = footer.tooltip
-        Self.applyPrimaryFooter(footer.primary, to: primaryLabel)
+        let prevHadSource = lastSourceApp != nil
+        let prevDetail = lastHeader?.detail
+        let prevWrapped = lastHeader?.isWrapped ?? false
+        let prevHadIssues = !(lastIssues?.isEmpty ?? true)
+        let prevPrimaryKind = lastHeader?.primary.isHostStyle
 
-        let targetFooterHeight = footer.hasDetailLine ? Self.twoLineFooterHeight : Self.footerHeight
-        if footerHeightConstraint.constant != targetFooterHeight {
-            footerHeightConstraint.constant = targetFooterHeight
+        hasConfiguredHeader = true
+
+        if settingsChanged {
+            lastShowSettingsButton = showSettingsButton
+            settingsButton.isHidden = !showSettingsButton
+            let inset: CGFloat = showSettingsButton ? -Self.settingsReservedWidth : 0
+            primaryWidthConstraint.constant = inset
+            sourceRowMaxWidthConstraint.constant = inset
         }
 
-        if let detail = footer.detail {
-            detailLabel.stringValue = detail
-            if !isShowingDetail {
-                primaryCenterYConstraint.isActive = false
-                if detailLabel.superview !== footerContainer {
-                    footerContainer.addSubview(detailLabel)
-                }
-                NSLayoutConstraint.activate([
-                    primaryTopConstraint,
-                    detailTopConstraint,
-                    detailLeadingConstraint,
-                    detailTrailingConstraint
-                ])
-                isShowingDetail = true
+        if sourceChanged {
+            lastSourceApp = sourceApp
+            if let sourceApp {
+                sourceRow.isHidden = false
+                sourceLabel.stringValue = sourceApp.displayLabel
+                let icon = AppAssetCache.shared.icon(for: sourceApp, pointSize: 14)
+                sourceIconView.image = icon
+                sourceIconView.isHidden = icon == nil
+            } else {
+                sourceRow.isHidden = true
+                sourceLabel.stringValue = ""
+                sourceIconView.image = nil
+                sourceIconView.isHidden = true
             }
-        } else if isShowingDetail {
-            NSLayoutConstraint.deactivate([
-                primaryTopConstraint,
-                detailTopConstraint,
-                detailLeadingConstraint,
-                detailTrailingConstraint
-            ])
-            detailLabel.removeFromSuperview()
-            primaryCenterYConstraint.isActive = true
-            isShowingDetail = false
+        }
+
+        if headerChanged {
+            lastHeader = header
+            headerContainer.toolTip = header.tooltip
+            primaryLabel.toolTip = header.tooltip
+            detailLabel.toolTip = header.tooltip
+            safeLinkPill.toolTip = header.tooltip
+
+            Self.applyPrimaryHeader(header.primary, to: primaryLabel)
+
+            if let detail = header.detail {
+                detailLabel.isHidden = false
+                Self.applyDetailHeader(detail, to: detailLabel, maxWidth: Self.detailContentWidth)
+            } else {
+                detailLabel.isHidden = true
+                detailLabel.stringValue = ""
+            }
+
+            safeLinkPill.isHidden = !header.isWrapped
+        }
+
+        if issuesChanged {
+            lastIssues = issues
+            if issues.isEmpty {
+                warningBanner.isHidden = true
+                warningLabel.stringValue = ""
+                warningBanner.toolTip = nil
+            } else {
+                warningBanner.isHidden = false
+                warningLabel.stringValue = "⚠ " + issues.joined(separator: " · ")
+                warningBanner.toolTip = issues.joined(separator: "\n")
+            }
+        }
+
+        let heightCouldChange = isFirst
+            || prevHadSource != (sourceApp != nil)
+            || prevDetail != header.detail
+            || prevWrapped != header.isWrapped
+            || prevHadIssues != !issues.isEmpty
+            || issuesChanged && !issues.isEmpty
+            || prevPrimaryKind != header.primary.isHostStyle
+
+        if heightCouldChange {
+            cachedHeaderHeight = ceil(headerContainer.fittingSize.height)
         }
     }
 
-    private static func applyPrimaryFooter(_ primary: FooterDisplay.Primary, to label: NSTextField) {
+    private static func applyPrimaryHeader(_ primary: HeaderDisplay.Primary, to label: NSTextField) {
         let paragraph = NSMutableParagraphStyle()
-        paragraph.alignment = .center
+        paragraph.alignment = .left
         switch primary {
         case .host(let parts):
             paragraph.lineBreakMode = .byTruncatingHead
             let attributed = NSMutableAttributedString()
             let dimAttributes: [NSAttributedString.Key: Any] = [
-                .font: NSFont.systemFont(ofSize: 11, weight: .regular),
-                .foregroundColor: NSColor(calibratedWhite: 0.66, alpha: 1),
+                .font: NSFont.systemFont(ofSize: 21, weight: .regular),
+                .foregroundColor: NSColor(calibratedWhite: 0.56, alpha: 1),
                 .paragraphStyle: paragraph
             ]
             let boldAttributes: [NSAttributedString.Key: Any] = [
-                .font: NSFont.systemFont(ofSize: 11, weight: .bold),
-                .foregroundColor: NSColor(calibratedWhite: 0.92, alpha: 1),
+                .font: NSFont.systemFont(ofSize: 21, weight: .bold),
+                .foregroundColor: NSColor(calibratedWhite: 0.96, alpha: 1),
                 .paragraphStyle: paragraph
             ]
             if !parts.prefix.isEmpty {
@@ -607,16 +817,92 @@ final class ChooserView: NSViewController {
             }
             label.attributedStringValue = attributed
             label.lineBreakMode = .byTruncatingHead
+
+        case .recipients(let displayed, let overflowCount):
+            paragraph.lineBreakMode = .byTruncatingMiddle
+            let attributed = NSMutableAttributedString()
+            let addressAttributes: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 20, weight: .bold),
+                .foregroundColor: NSColor(calibratedWhite: 0.96, alpha: 1),
+                .paragraphStyle: paragraph
+            ]
+            attributed.append(NSAttributedString(string: displayed, attributes: addressAttributes))
+            if overflowCount > 0 {
+                let overflowAttributes: [NSAttributedString.Key: Any] = [
+                    .font: NSFont.systemFont(ofSize: 20, weight: .medium),
+                    .foregroundColor: NSColor(calibratedWhite: 0.58, alpha: 1),
+                    .paragraphStyle: paragraph
+                ]
+                attributed.append(NSAttributedString(string: " +\(overflowCount)", attributes: overflowAttributes))
+            }
+            label.attributedStringValue = attributed
+            label.lineBreakMode = .byTruncatingMiddle
+
         case .plain(let text):
             paragraph.lineBreakMode = .byTruncatingMiddle
             let attributes: [NSAttributedString.Key: Any] = [
-                .font: NSFont.systemFont(ofSize: 11, weight: .semibold),
-                .foregroundColor: NSColor(calibratedWhite: 0.90, alpha: 1),
+                .font: NSFont.systemFont(ofSize: 20, weight: .bold),
+                .foregroundColor: NSColor(calibratedWhite: 0.96, alpha: 1),
                 .paragraphStyle: paragraph
             ]
             label.attributedStringValue = NSAttributedString(string: text, attributes: attributes)
             label.lineBreakMode = .byTruncatingMiddle
         }
+    }
+
+    private static func applyDetailHeader(_ text: String, to label: NSTextField, maxWidth: CGFloat) {
+        let truncated = middleTruncatedForTwoLines(text, font: Self.detailFont, width: maxWidth)
+        label.stringValue = truncated
+        label.lineBreakMode = truncated == text ? .byCharWrapping : .byTruncatingMiddle
+        // Keep lineBreakMode consistent on single-line text so tests and single-line rendering both middle-truncate cleanly.
+        let singleLineWidth = (text as NSString).size(withAttributes: [.font: Self.detailFont]).width
+        if singleLineWidth <= maxWidth {
+            label.lineBreakMode = .byTruncatingMiddle
+        } else if truncated == text {
+            label.lineBreakMode = .byCharWrapping
+        } else {
+            label.lineBreakMode = .byCharWrapping
+        }
+    }
+
+    static func middleTruncatedForTwoLines(_ text: String, font: NSFont, width: CGFloat) -> String {
+        let singleLineHeight = ceil(font.ascender - font.descender + font.leading)
+        let twoLineMaxHeight = singleLineHeight * 2 + 2
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineBreakMode = .byCharWrapping
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .paragraphStyle: paragraph
+        ]
+        func fits(_ candidate: String) -> Bool {
+            let rect = (candidate as NSString).boundingRect(
+                with: NSSize(width: width, height: .greatestFiniteMagnitude),
+                options: [.usesLineFragmentOrigin, .usesFontLeading],
+                attributes: attributes
+            )
+            return ceil(rect.height) <= twoLineMaxHeight
+        }
+        if fits(text) {
+            return text
+        }
+        let chars = Array(text)
+        guard chars.count > 4 else { return text }
+        var low = 2
+        var high = chars.count - 1
+        var best = String(chars.prefix(1)) + "…" + String(chars.suffix(1))
+        while low <= high {
+            let mid = (low + high) / 2
+            let headCount = (mid + 1) / 2
+            let tailCount = mid - headCount
+            let candidate = String(chars.prefix(headCount)) + "…" + String(chars.suffix(tailCount))
+            if fits(candidate) {
+                best = candidate
+                low = mid + 1
+            } else {
+                high = mid - 1
+            }
+        }
+        return best
     }
 
     func activateKeyMonitor() {

@@ -209,16 +209,36 @@ enum URLRouter {
     }
 }
 
+struct IncomingLink: Equatable, Sendable {
+    let url: URL
+    let sourceApp: SourceApp?
+
+    init(url: URL, sourceApp: SourceApp? = nil) {
+        self.url = url
+        self.sourceApp = sourceApp
+    }
+}
+
 struct URLQueue {
-    private var values: [URL] = []
+    private var values: [IncomingLink] = []
 
     var isEmpty: Bool { values.isEmpty }
 
-    mutating func enqueue(_ url: URL) { values.append(url) }
+    mutating func enqueue(_ url: URL, sourceApp: SourceApp? = nil) {
+        values.append(IncomingLink(url: url, sourceApp: sourceApp))
+    }
 
-    mutating func dequeue() -> URL? {
+    mutating func enqueue(_ link: IncomingLink) {
+        values.append(link)
+    }
+
+    mutating func dequeueLink() -> IncomingLink? {
         guard !values.isEmpty else { return nil }
         return values.removeFirst()
+    }
+
+    mutating func dequeue() -> URL? {
+        dequeueLink()?.url
     }
 }
 

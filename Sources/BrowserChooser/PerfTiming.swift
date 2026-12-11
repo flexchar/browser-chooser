@@ -76,10 +76,11 @@ struct PerfTimer: Sendable {
         totalMs: Double,
         rows: Int,
         profileCache: CacheState,
-        panelReuse: CacheState
+        panelReuse: CacheState,
+        sourceApp: String? = nil
     ) {
         guard enabled else { return }
-        sink(String(
+        var line = String(
             format: "[browser-chooser timing] path=%@ mode=%@ profiles_ms=%.3f rules_ms=%.3f dest_ms=%.3f ui_ms=%.3f show_ms=%.3f total_ms=%.3f rows=%d profile_cache=%@ panel_reuse=%@",
             PathKind.open.rawValue,
             mode.rawValue,
@@ -92,7 +93,15 @@ struct PerfTimer: Sendable {
             rows,
             profileCache.rawValue,
             panelReuse.rawValue
-        ))
+        )
+        if let sourceApp, !sourceApp.isEmpty {
+            let safeName = sourceApp
+                .replacingOccurrences(of: "\n", with: " ")
+                .replacingOccurrences(of: "\r", with: " ")
+                .replacingOccurrences(of: "\"", with: "'")
+            line += " source_app=\"\(safeName)\""
+        }
+        sink(line)
     }
 
     func recordLaunch(

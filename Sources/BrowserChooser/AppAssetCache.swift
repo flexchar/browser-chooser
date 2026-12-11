@@ -6,9 +6,15 @@ import Foundation
 final class AppAssetCache {
     static let shared = AppAssetCache()
 
+    private struct IconCacheKey: Hashable {
+        let path: String
+        let pointSize: Int
+    }
+
     private var appURLs: [String: URL] = [:]
-    private var icons: [String: NSImage] = [:]
+    private var icons: [IconCacheKey: NSImage] = [:]
     private var cachedCopyAddressIcon: NSImage?
+    private var cachedSettingsIcon: NSImage?
 
     var copyAddressIcon: NSImage? {
         if let cachedCopyAddressIcon {
@@ -23,13 +29,26 @@ final class AppAssetCache {
         return configured
     }
 
+    var settingsIcon: NSImage? {
+        if let cachedSettingsIcon {
+            return cachedSettingsIcon
+        }
+        guard let symbol = NSImage(systemSymbolName: "gearshape", accessibilityDescription: "Routing settings") else {
+            return nil
+        }
+        let config = NSImage.SymbolConfiguration(pointSize: 13.5, weight: .medium)
+        let configured = symbol.withSymbolConfiguration(config) ?? symbol
+        cachedSettingsIcon = configured
+        return configured
+    }
+
     func appURL(forBundleIdentifier bundleID: String) -> URL? {
         if let cached = appURLs[bundleID] {
             if access(cached.path, F_OK) == 0 {
                 return cached
             }
             appURLs.removeValue(forKey: bundleID)
-            icons.removeValue(forKey: cached.path)
+            icons = icons.filter { $0.key.path != cached.path }
         }
         guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else {
             return nil
@@ -42,24 +61,35 @@ final class AppAssetCache {
         appURL(forBundleIdentifier: bundleIdentifier) != nil
     }
 
-    func icon(forBundleIdentifier bundleID: String) -> NSImage? {
+    func icon(forBundleIdentifier bundleID: String, pointSize: CGFloat = 20) -> NSImage? {
         guard let url = appURL(forBundleIdentifier: bundleID) else { return nil }
-        return icon(forAppPath: url.path)
+        return icon(forAppPath: url.path, pointSize: pointSize)
     }
 
-    func icon(forAppPath path: String) -> NSImage? {
-        if let cached = icons[path] {
+    func icon(forAppPath path: String, pointSize: CGFloat = 20) -> NSImage? {
+        let key = IconCacheKey(path: path, pointSize: Int(pointSize.rounded()))
+        if let cached = icons[key] {
             if access(path, F_OK) == 0 {
                 return cached
             }
-            icons.removeValue(forKey: path)
+            icons.removeValue(forKey: key)
             return nil
         }
         guard access(path, F_OK) == 0 else { return nil }
         let source = NSWorkspace.shared.icon(forFile: path)
-        let rendered = Self.prerenderIcon(source, pointSize: 20)
-        icons[path] = rendered
+        let rendered = Self.prerenderIcon(source, pointSize: pointSize)
+        icons[key] = rendered
         return rendered
+    }
+
+    func icon(for sourceApp: SourceApp, pointSize: CGFloat = 14) -> NSImage? {
+        if let path = sourceApp.bundleURL?.path, let image = icon(forAppPath: path, pointSize: pointSize) {
+            return image
+        }
+        if let bundleID = sourceApp.bundleIdentifier {
+            return icon(forBundleIdentifier: bundleID, pointSize: pointSize)
+        }
+        return nil
     }
 
     func warmUp(bundleIdentifiers: [String], appPaths: [String] = []) {
@@ -70,12 +100,14 @@ final class AppAssetCache {
             _ = icon(forAppPath: path)
         }
         _ = copyAddressIcon
+        _ = settingsIcon
     }
 
     func reset() {
         appURLs.removeAll()
         icons.removeAll()
         cachedCopyAddressIcon = nil
+        cachedSettingsIcon = nil
     }
 
     private static func prerenderIcon(_ source: NSImage, pointSize: CGFloat) -> NSImage {
