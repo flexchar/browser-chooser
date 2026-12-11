@@ -16,7 +16,7 @@ struct HeaderDisplay: Equatable, Sendable {
 
         var text: String {
             switch self {
-            case .host(let parts): parts.fullText
+            case .host(let parts): parts.registrableDomain + parts.suffix
             case .recipients(let displayed, let overflowCount):
                 overflowCount > 0 ? "\(displayed) +\(overflowCount)" : displayed
             case .plain(let value): value
@@ -31,10 +31,30 @@ struct HeaderDisplay: Equatable, Sendable {
 
     let primary: Primary
     let detail: String?
+    let queryParamCount: Int
     let isWrapped: Bool
     let tooltip: String
 
-    var hasDetailLine: Bool { detail != nil }
+    init(
+        primary: Primary,
+        detail: String?,
+        queryParamCount: Int = 0,
+        isWrapped: Bool,
+        tooltip: String
+    ) {
+        self.primary = primary
+        self.detail = detail
+        self.queryParamCount = queryParamCount
+        self.isWrapped = isWrapped
+        self.tooltip = tooltip
+    }
+
+    var queryParamChipText: String? {
+        guard queryParamCount > 0 else { return nil }
+        return queryParamCount == 1 ? "+1 param" : "+\(queryParamCount) params"
+    }
+
+    var hasDetailLine: Bool { detail != nil || queryParamCount > 0 }
 }
 
 enum URLDisplayFormatter {
@@ -105,15 +125,29 @@ enum URLDisplayFormatter {
         let displayURL = safeLink?.url ?? url
         let isWrapped = safeLink?.isSafeLink ?? false
 
+        let components = URLComponents(url: displayURL, resolvingAgainstBaseURL: false)
+        let queryParamCount = queryParameterCount(from: components)
+        let collapsedPath = components.flatMap { formattedPath($0.path) }
+
         let primary: HeaderDisplay.Primary
+        let detail: String?
         if let rawHost = displayURL.host(percentEncoded: false), !rawHost.isEmpty {
             let port = nonDefaultPort(for: displayURL)
-            primary = .host(splitHost(rawHost, port: port))
+            let parts = splitHost(rawHost, port: port)
+            primary = .host(parts)
+
+            let hasSubdomain = !parts.prefix.isEmpty
+            let hasPath = collapsedPath != nil
+            let hasQuery = queryParamCount > 0
+            if hasSubdomain || hasPath || hasQuery {
+                detail = parts.fullText + (collapsedPath ?? "")
+            } else {
+                detail = nil
+            }
         } else {
             primary = .plain(URLRouter.hostLabel(for: displayURL))
+            detail = collapsedPath
         }
-
-        let detail = formattedPathAndQuery(for: displayURL)
 
         var tooltipLines: [String] = []
         if isWrapped {
@@ -124,7 +158,13 @@ enum URLDisplayFormatter {
         }
         tooltipLines.append(contentsOf: issues)
 
-        return HeaderDisplay(primary: primary, detail: detail, isWrapped: isWrapped, tooltip: tooltipLines.joined(separator: "\n"))
+        return HeaderDisplay(
+            primary: primary,
+            detail: detail,
+            queryParamCount: queryParamCount,
+            isWrapped: isWrapped,
+            tooltip: tooltipLines.joined(separator: "\n")
+        )
     }
 
     static func header(for mailto: MailtoLink) -> HeaderDisplay {
@@ -149,21 +189,106 @@ enum URLDisplayFormatter {
         return HeaderDisplay(primary: primary, detail: nonEmptyDetail, isWrapped: false, tooltip: tooltipLines.joined(separator: "\n"))
     }
 
-    private static func formattedPathAndQuery(for url: URL) -> String? {
-        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
-        let rawPath = components.path
-        let rawQuery = components.percentEncodedQuery.map { $0.removingPercentEncoding ?? $0 }
-        let rawFragment = components.percentEncodedFragment.map { $0.removingPercentEncoding ?? $0 }
+    static func formattedPath(_ rawPath: String) -> String? {
+        let rawSegments = rawPath.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        guard !rawSegments.isEmpty else { return nil }
+        var collapsed: [String] = []
+        collapsed.reserveCapacity(rawSegments.count)
+        for segment in rawSegments {
+            if isTokenLikePathSegment(segment) {
+                if collapsed.last != "…" {
+                    collapsed.append("…")
+                }
+            } else {
+                collapsed.append(segment)
+            }
+        }
+        return "/" + collapsed.joined(separator: "/")
+    }
 
-        let hasMeaningfulPath = !rawPath.isEmpty && rawPath != "/"
-        let hasQuery = rawQuery.map { !$0.isEmpty } ?? false
-        let hasFragment = rawFragment.map { !$0.isEmpty } ?? false
-        guard hasMeaningfulPath || hasQuery || hasFragment else { return nil }
+    static func isTokenLikePathSegment(_ segment: String) -> Bool {
+        guard !segment.isEmpty,
+              segment.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else {
+            return false
+        }
 
-        var result = hasMeaningfulPath ? rawPath : ""
-        if let rawQuery, !rawQuery.isEmpty { result += "?\(rawQuery)" }
-        if let rawFragment, !rawFragment.isEmpty { result += "#\(rawFragment)" }
-        return result.isEmpty ? nil : result
+        if isUUID(segment) { return true }
+
+        if segment.count >= 24 {
+            let dotParts = segment.split(separator: ".", omittingEmptySubsequences: false)
+            if dotParts.count == 3 && dotParts.allSatisfy({ !$0.isEmpty && isBase64URLChars($0) }) {
+                return true
+            }
+        }
+
+        if segment.count >= 16 && isBase64OrURLChars(segment) {
+            if segment.hasSuffix("=") || segment.contains("+") {
+                return true
+            }
+        }
+
+        guard segment.count >= 24 else { return false }
+
+        if !segment.contains("-") && !segment.contains(".") && isBase64OrURLChars(segment) {
+            return true
+        }
+
+        if isBase64OrURLChars(segment) {
+            var hasUpper = false
+            var hasLower = false
+            var digitCount = 0
+            var hasUnderscore = false
+            for byte in segment.utf8 {
+                if byte >= 65 && byte <= 90 { hasUpper = true }
+                else if byte >= 97 && byte <= 122 { hasLower = true }
+                else if byte >= 48 && byte <= 57 { digitCount += 1 }
+                else if byte == 95 { hasUnderscore = true }
+            }
+            let hasLongChunk = segment.split(separator: "-").contains { $0.count >= 16 }
+            if (hasUpper && hasLower && digitCount > 0) ||
+                (hasUnderscore && (hasUpper || digitCount >= 4)) ||
+                digitCount >= 6 ||
+                hasLongChunk {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    private static func queryParameterCount(from components: URLComponents?) -> Int {
+        guard let items = components?.queryItems, !items.isEmpty else { return 0 }
+        return items.filter { !($0.name.isEmpty && ($0.value?.isEmpty ?? true)) }.count
+    }
+
+    private static func isUUID(_ segment: String) -> Bool {
+        guard segment.count == 36 else { return false }
+        let bytes = Array(segment.utf8)
+        let dashIndices: Set<Int> = [8, 13, 18, 23]
+        for (index, byte) in bytes.enumerated() {
+            if dashIndices.contains(index) {
+                if byte != 45 { return false }
+            } else {
+                let isHex = (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 70) || (byte >= 97 && byte <= 102)
+                if !isHex { return false }
+            }
+        }
+        return true
+    }
+
+    private static func isBase64URLChars<S: StringProtocol>(_ value: S) -> Bool {
+        value.utf8.allSatisfy { byte in
+            (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) ||
+            (byte >= 48 && byte <= 57) || byte == 45 || byte == 95
+        }
+    }
+
+    private static func isBase64OrURLChars(_ value: String) -> Bool {
+        value.utf8.allSatisfy { byte in
+            (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) ||
+            (byte >= 48 && byte <= 57) || byte == 43 || byte == 45 ||
+            byte == 95 || byte == 61
+        }
     }
 
     private static func nonDefaultPort(for url: URL) -> Int? {

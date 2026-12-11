@@ -365,10 +365,13 @@ final class ChooserView: NSViewController {
     static let headerBottomPadding: CGFloat = 12
     static let headerStackSpacing: CGFloat = 4
     static let settingsReservedWidth: CGFloat = 30
-    static let detailFont = NSFont.systemFont(ofSize: 13, weight: .regular)
+    static let primaryHostFont = NSFont.systemFont(ofSize: 21, weight: .bold)
+    static let primaryHostSuffixFont = NSFont.systemFont(ofSize: 21, weight: .regular)
+    static let primaryOtherFont = NSFont.systemFont(ofSize: 20, weight: .bold)
+    static let detailFont = NSFont.systemFont(ofSize: 12.5, weight: .regular)
+    static let queryChipFont = NSFont.systemFont(ofSize: 10.5, weight: .medium)
     static let warningFont = NSFont.systemFont(ofSize: 11.5, weight: .regular)
 
-    private static let detailContentWidth: CGFloat = width - 2 * headerHorizontalInset
     private static let warningContentWidth: CGFloat = width - 2 * headerHorizontalInset - 16
 
     private var rowItems: [ChooserRowItem] = []
@@ -396,7 +399,10 @@ final class ChooserView: NSViewController {
     private let sourceIconView = NSImageView()
     private let sourceLabel = NSTextField(labelWithString: "")
     private let primaryLabel = NSTextField(labelWithString: "")
-    private let detailLabel = NSTextField(wrappingLabelWithString: "")
+    private let detailRow = NSStackView()
+    private let detailLabel = NSTextField(labelWithString: "")
+    private let queryChip = NSView()
+    private let queryChipLabel = NSTextField(labelWithString: "")
     private let safeLinkPill = NSView()
     private let safeLinkLabel = NSTextField(labelWithString: "wrapped by Safe Links")
     private let warningBanner = NSView()
@@ -488,28 +494,72 @@ final class ChooserView: NSViewController {
         sourceRow.isHidden = true
         sourceIconView.isHidden = true
 
-        // Primary headline (domain / email address / filename)
+        // Primary headline (registrable domain / email address / filename)
+        primaryLabel.font = Self.primaryHostFont
         primaryLabel.alignment = .left
         primaryLabel.maximumNumberOfLines = 1
+        primaryLabel.lineBreakMode = .byTruncatingMiddle
         primaryLabel.cell?.usesSingleLineMode = true
+        primaryLabel.cell?.wraps = false
         primaryLabel.identifier = NSUserInterfaceItemIdentifier("header-primary")
         primaryLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        primaryLabel.setContentCompressionResistancePriority(.required, for: .vertical)
+        primaryLabel.setContentHuggingPriority(.required, for: .vertical)
         primaryLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        // Detail line (path/query or email subject, ~13pt secondary, middle-truncated, max 2 lines)
+        // Detail row (full host + path or email subject, 1 line middle-truncated, plus optional +N params chip)
+        detailRow.orientation = .horizontal
+        detailRow.alignment = .centerY
+        detailRow.spacing = 6
+        detailRow.detachesHiddenViews = true
+        detailRow.identifier = NSUserInterfaceItemIdentifier("header-detail-row")
+        detailRow.setContentCompressionResistancePriority(.required, for: .vertical)
+        detailRow.setContentHuggingPriority(.required, for: .vertical)
+        detailRow.translatesAutoresizingMaskIntoConstraints = false
+
         detailLabel.font = Self.detailFont
         detailLabel.textColor = NSColor(calibratedWhite: 0.64, alpha: 1)
         detailLabel.alignment = .left
         detailLabel.lineBreakMode = .byTruncatingMiddle
-        detailLabel.maximumNumberOfLines = 2
-        detailLabel.cell?.wraps = true
-        detailLabel.cell?.usesSingleLineMode = false
-        detailLabel.cell?.truncatesLastVisibleLine = true
-        detailLabel.preferredMaxLayoutWidth = Self.detailContentWidth
+        detailLabel.maximumNumberOfLines = 1
+        detailLabel.cell?.usesSingleLineMode = true
+        detailLabel.cell?.wraps = false
         detailLabel.identifier = NSUserInterfaceItemIdentifier("header-detail")
+        detailLabel.setContentHuggingPriority(.defaultHigh, for: .horizontal)
         detailLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        detailLabel.setContentHuggingPriority(.required, for: .vertical)
+        detailLabel.setContentCompressionResistancePriority(.required, for: .vertical)
         detailLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        queryChip.wantsLayer = true
+        queryChip.layer?.cornerRadius = 4
+        queryChip.layer?.backgroundColor = NSColor(calibratedWhite: 1, alpha: 0.08).cgColor
+        queryChip.identifier = NSUserInterfaceItemIdentifier("header-query-chip")
+        queryChip.setContentHuggingPriority(.required, for: .horizontal)
+        queryChip.setContentCompressionResistancePriority(.required, for: .horizontal)
+        queryChip.setContentHuggingPriority(.required, for: .vertical)
+        queryChip.setContentCompressionResistancePriority(.required, for: .vertical)
+        queryChip.translatesAutoresizingMaskIntoConstraints = false
+
+        queryChipLabel.font = Self.queryChipFont
+        queryChipLabel.textColor = NSColor(calibratedWhite: 0.68, alpha: 1)
+        queryChipLabel.alignment = .center
+        queryChipLabel.maximumNumberOfLines = 1
+        queryChipLabel.cell?.usesSingleLineMode = true
+        queryChipLabel.cell?.wraps = false
+        queryChipLabel.identifier = NSUserInterfaceItemIdentifier("header-query-chip-label")
+        queryChipLabel.setContentHuggingPriority(.required, for: .horizontal)
+        queryChipLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        queryChipLabel.setContentHuggingPriority(.required, for: .vertical)
+        queryChipLabel.setContentCompressionResistancePriority(.required, for: .vertical)
+        queryChipLabel.translatesAutoresizingMaskIntoConstraints = false
+        queryChip.addSubview(queryChipLabel)
+
+        detailRow.addArrangedSubview(detailLabel)
+        detailRow.addArrangedSubview(queryChip)
+        detailRow.isHidden = true
         detailLabel.isHidden = true
+        queryChip.isHidden = true
 
         // Safe Link pill ("wrapped by Safe Links")
         safeLinkPill.wantsLayer = true
@@ -549,12 +599,12 @@ final class ChooserView: NSViewController {
 
         headerStack.addArrangedSubview(sourceRow)
         headerStack.addArrangedSubview(primaryLabel)
-        headerStack.addArrangedSubview(detailLabel)
+        headerStack.addArrangedSubview(detailRow)
         headerStack.addArrangedSubview(safeLinkPill)
         headerStack.addArrangedSubview(warningBanner)
-        headerStack.setCustomSpacing(5, after: sourceRow)
-        headerStack.setCustomSpacing(1, after: primaryLabel)
-        headerStack.setCustomSpacing(6, after: detailLabel)
+        headerStack.setCustomSpacing(4, after: sourceRow)
+        headerStack.setCustomSpacing(2, after: primaryLabel)
+        headerStack.setCustomSpacing(6, after: detailRow)
         headerStack.setCustomSpacing(6, after: safeLinkPill)
 
         headerContainer.addSubview(settingsButton)
@@ -607,7 +657,11 @@ final class ChooserView: NSViewController {
             sourceIconView.heightAnchor.constraint(equalToConstant: 14),
             sourceRowMaxWidthConstraint,
             primaryWidthConstraint,
-            detailLabel.widthAnchor.constraint(equalTo: headerStack.widthAnchor),
+            detailRow.widthAnchor.constraint(lessThanOrEqualTo: headerStack.widthAnchor),
+            queryChipLabel.leadingAnchor.constraint(equalTo: queryChip.leadingAnchor, constant: 5),
+            queryChipLabel.trailingAnchor.constraint(equalTo: queryChip.trailingAnchor, constant: -5),
+            queryChipLabel.topAnchor.constraint(equalTo: queryChip.topAnchor, constant: 1.5),
+            queryChipLabel.bottomAnchor.constraint(equalTo: queryChip.bottomAnchor, constant: -1.5),
 
             safeLinkLabel.leadingAnchor.constraint(equalTo: safeLinkPill.leadingAnchor, constant: 7),
             safeLinkLabel.trailingAnchor.constraint(equalTo: safeLinkPill.trailingAnchor, constant: -7),
@@ -714,7 +768,8 @@ final class ChooserView: NSViewController {
         }
 
         let prevHadSource = lastSourceApp != nil
-        let prevDetail = lastHeader?.detail
+        let prevHadDetail = lastHeader?.hasDetailLine ?? false
+        let prevHadQueryChip = (lastHeader?.queryParamCount ?? 0) > 0
         let prevWrapped = lastHeader?.isWrapped ?? false
         let prevHadIssues = !(lastIssues?.isEmpty ?? true)
         let prevPrimaryKind = lastHeader?.primary.isHostStyle
@@ -749,19 +804,30 @@ final class ChooserView: NSViewController {
             lastHeader = header
             headerContainer.toolTip = header.tooltip
             primaryLabel.toolTip = header.tooltip
+            detailRow.toolTip = header.tooltip
             detailLabel.toolTip = header.tooltip
+            queryChip.toolTip = header.tooltip
             safeLinkPill.toolTip = header.tooltip
 
             Self.applyPrimaryHeader(header.primary, to: primaryLabel)
 
             if let detail = header.detail {
                 detailLabel.isHidden = false
-                Self.applyDetailHeader(detail, to: detailLabel, maxWidth: Self.detailContentWidth)
+                detailLabel.stringValue = detail
             } else {
                 detailLabel.isHidden = true
                 detailLabel.stringValue = ""
             }
 
+            if let chipText = header.queryParamChipText {
+                queryChip.isHidden = false
+                queryChipLabel.stringValue = chipText
+            } else {
+                queryChip.isHidden = true
+                queryChipLabel.stringValue = ""
+            }
+
+            detailRow.isHidden = !header.hasDetailLine
             safeLinkPill.isHidden = !header.isWrapped
         }
 
@@ -780,13 +846,15 @@ final class ChooserView: NSViewController {
 
         let heightCouldChange = isFirst
             || prevHadSource != (sourceApp != nil)
-            || prevDetail != header.detail
+            || prevHadDetail != header.hasDetailLine
+            || prevHadQueryChip != (header.queryParamCount > 0)
             || prevWrapped != header.isWrapped
             || prevHadIssues != !issues.isEmpty
-            || issuesChanged && !issues.isEmpty
+            || (issuesChanged && !issues.isEmpty)
             || prevPrimaryKind != header.primary.isHostStyle
 
         if heightCouldChange {
+            primaryLabel.invalidateIntrinsicContentSize()
             cachedHeaderHeight = ceil(headerContainer.fittingSize.height)
         }
     }
@@ -794,35 +862,33 @@ final class ChooserView: NSViewController {
     private static func applyPrimaryHeader(_ primary: HeaderDisplay.Primary, to label: NSTextField) {
         let paragraph = NSMutableParagraphStyle()
         paragraph.alignment = .left
+        paragraph.lineBreakMode = .byTruncatingMiddle
         switch primary {
         case .host(let parts):
-            paragraph.lineBreakMode = .byTruncatingHead
+            label.font = Self.primaryHostFont
             let attributed = NSMutableAttributedString()
-            let dimAttributes: [NSAttributedString.Key: Any] = [
-                .font: NSFont.systemFont(ofSize: 21, weight: .regular),
-                .foregroundColor: NSColor(calibratedWhite: 0.56, alpha: 1),
-                .paragraphStyle: paragraph
-            ]
             let boldAttributes: [NSAttributedString.Key: Any] = [
-                .font: NSFont.systemFont(ofSize: 21, weight: .bold),
+                .font: Self.primaryHostFont,
                 .foregroundColor: NSColor(calibratedWhite: 0.96, alpha: 1),
                 .paragraphStyle: paragraph
             ]
-            if !parts.prefix.isEmpty {
-                attributed.append(NSAttributedString(string: parts.prefix, attributes: dimAttributes))
-            }
             attributed.append(NSAttributedString(string: parts.registrableDomain, attributes: boldAttributes))
             if !parts.suffix.isEmpty {
-                attributed.append(NSAttributedString(string: parts.suffix, attributes: dimAttributes))
+                let suffixAttributes: [NSAttributedString.Key: Any] = [
+                    .font: Self.primaryHostSuffixFont,
+                    .foregroundColor: NSColor(calibratedWhite: 0.56, alpha: 1),
+                    .paragraphStyle: paragraph
+                ]
+                attributed.append(NSAttributedString(string: parts.suffix, attributes: suffixAttributes))
             }
             label.attributedStringValue = attributed
-            label.lineBreakMode = .byTruncatingHead
+            label.lineBreakMode = .byTruncatingMiddle
 
         case .recipients(let displayed, let overflowCount):
-            paragraph.lineBreakMode = .byTruncatingMiddle
+            label.font = Self.primaryOtherFont
             let attributed = NSMutableAttributedString()
             let addressAttributes: [NSAttributedString.Key: Any] = [
-                .font: NSFont.systemFont(ofSize: 20, weight: .bold),
+                .font: Self.primaryOtherFont,
                 .foregroundColor: NSColor(calibratedWhite: 0.96, alpha: 1),
                 .paragraphStyle: paragraph
             ]
@@ -839,70 +905,15 @@ final class ChooserView: NSViewController {
             label.lineBreakMode = .byTruncatingMiddle
 
         case .plain(let text):
-            paragraph.lineBreakMode = .byTruncatingMiddle
+            label.font = Self.primaryOtherFont
             let attributes: [NSAttributedString.Key: Any] = [
-                .font: NSFont.systemFont(ofSize: 20, weight: .bold),
+                .font: Self.primaryOtherFont,
                 .foregroundColor: NSColor(calibratedWhite: 0.96, alpha: 1),
                 .paragraphStyle: paragraph
             ]
             label.attributedStringValue = NSAttributedString(string: text, attributes: attributes)
             label.lineBreakMode = .byTruncatingMiddle
         }
-    }
-
-    private static func applyDetailHeader(_ text: String, to label: NSTextField, maxWidth: CGFloat) {
-        let truncated = middleTruncatedForTwoLines(text, font: Self.detailFont, width: maxWidth)
-        label.stringValue = truncated
-        label.lineBreakMode = truncated == text ? .byCharWrapping : .byTruncatingMiddle
-        // Keep lineBreakMode consistent on single-line text so tests and single-line rendering both middle-truncate cleanly.
-        let singleLineWidth = (text as NSString).size(withAttributes: [.font: Self.detailFont]).width
-        if singleLineWidth <= maxWidth {
-            label.lineBreakMode = .byTruncatingMiddle
-        } else if truncated == text {
-            label.lineBreakMode = .byCharWrapping
-        } else {
-            label.lineBreakMode = .byCharWrapping
-        }
-    }
-
-    static func middleTruncatedForTwoLines(_ text: String, font: NSFont, width: CGFloat) -> String {
-        let singleLineHeight = ceil(font.ascender - font.descender + font.leading)
-        let twoLineMaxHeight = singleLineHeight * 2 + 2
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.lineBreakMode = .byCharWrapping
-        let attributes: [NSAttributedString.Key: Any] = [
-            .font: font,
-            .paragraphStyle: paragraph
-        ]
-        func fits(_ candidate: String) -> Bool {
-            let rect = (candidate as NSString).boundingRect(
-                with: NSSize(width: width, height: .greatestFiniteMagnitude),
-                options: [.usesLineFragmentOrigin, .usesFontLeading],
-                attributes: attributes
-            )
-            return ceil(rect.height) <= twoLineMaxHeight
-        }
-        if fits(text) {
-            return text
-        }
-        let chars = Array(text)
-        guard chars.count > 4 else { return text }
-        var low = 2
-        var high = chars.count - 1
-        var best = String(chars.prefix(1)) + "…" + String(chars.suffix(1))
-        while low <= high {
-            let mid = (low + high) / 2
-            let headCount = (mid + 1) / 2
-            let tailCount = mid - headCount
-            let candidate = String(chars.prefix(headCount)) + "…" + String(chars.suffix(tailCount))
-            if fits(candidate) {
-                best = candidate
-                low = mid + 1
-            } else {
-                high = mid - 1
-            }
-        }
-        return best
     }
 
     func activateKeyMonitor() {
