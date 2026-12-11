@@ -1053,6 +1053,141 @@ final class BrowserChooserTests: XCTestCase {
         XCTAssertTrue(schemes.contains("mailto"))
     }
 
+    @MainActor func testReusedChooserPanelSwitchesCleanlyBetweenMailtoAndBrowserRequests() throws {
+        let appleMailURL = AppAssetCache.shared.appURL(forBundleIdentifier: MailtoConfiguration.appleMailBundleID)
+            ?? URL(fileURLWithPath: "/System/Applications/Mail.app")
+        let mailtoWithSubject = try XCTUnwrap(MailtoLink.parse(URL(string: "mailto:alice@example.com,bob@example.com?subject=Quarterly%20Plan")!))
+        let mailtoDestinations: [MailtoDestination] = [.copyAddress, .appleMail(appURL: appleMailURL), .gmailInEdge]
+
+        var mailtoChosen: [MailtoDestination] = []
+        var mailtoClosedCount = 0
+        let controller = ChooserWindowController(
+            mailto: mailtoWithSubject,
+            destinations: mailtoDestinations,
+            choose: { _, dest in mailtoChosen.append(dest) },
+            closed: { _ in mailtoClosedCount += 1 }
+        )
+        let originalWindow = try XCTUnwrap(controller.window)
+        let mailtoRequestID = controller.requestID
+        let viewController = try XCTUnwrap(originalWindow.contentViewController as? ChooserView)
+        let scroll = try XCTUnwrap(originalWindow.contentView?.subviews.compactMap { $0 as? NSScrollView }.first)
+
+        originalWindow.contentView?.layoutSubtreeIfNeeded()
+        scroll.documentView?.layoutSubtreeIfNeeded()
+        XCTAssertEqual(originalWindow.title, "Choose an email action")
+        XCTAssertEqual(originalWindow.contentLayoutRect.size, NSSize(width: 296, height: 152))
+
+        let mailtoLabels = allSubviews(of: try XCTUnwrap(originalWindow.contentView)).compactMap { $0 as? NSTextField }
+        XCTAssertEqual(mailtoLabels.first { $0.identifier?.rawValue == "footer-primary" }?.stringValue, "alice@example.com, bob@example.com")
+        XCTAssertEqual(mailtoLabels.first { $0.identifier?.rawValue == "footer-detail" }?.stringValue, "Quarterly Plan")
+
+        let mailtoRows = try XCTUnwrap((scroll.documentView as? NSStackView)?.arrangedSubviews.compactMap { $0 as? NSButton })
+        XCTAssertEqual(mailtoRows.count, 3)
+        XCTAssertEqual(mailtoRows.compactMap { row in
+            allSubviews(of: row).compactMap { $0 as? NSTextField }.first { $0.identifier?.rawValue == "mailto-title" }?.stringValue
+        }, ["Copy address", "Apple Mail", "Gmail"])
+        XCTAssertNil(allSubviews(of: mailtoRows[0]).compactMap { $0 as? NSTextField }.first { $0.identifier?.rawValue == "browser" })
+        let copyIconView = try XCTUnwrap(allSubviews(of: mailtoRows[0]).compactMap { $0 as? NSImageView }.first)
+        XCTAssertNotNil(copyIconView.contentTintColor)
+
+        // Show copied feedback, then dismiss (reusing panel rather than destroying it)
+        controller.showCopiedFeedback(at: 0)
+        XCTAssertEqual(allSubviews(of: mailtoRows[0]).compactMap { $0 as? NSTextField }.first { $0.identifier?.rawValue == "mailto-title" }?.stringValue, "Copied")
+        XCTAssertEqual(allSubviews(of: mailtoRows[0]).compactMap { $0 as? NSTextField }.first { $0.identifier?.rawValue == "mailto-subtitle" }?.stringValue, "✓")
+        controller.dismiss()
+        XCTAssertEqual(mailtoClosedCount, 1)
+        XCTAssertFalse(controller.shouldCloseOnResignKey)
+
+        // Reuse the exact same panel for a browser request with path + suggested pill
+        let rave = BrowserProfile(browser: .chrome, directory: "Profile 8", name: "RAVE Yoga")
+        let personal = BrowserProfile(browser: .edge, directory: "Default", name: "Personal")
+        let joe = BrowserProfile(browser: .chrome, directory: "Default", name: "JOE")
+        let safari = BrowserProfile(browser: .safari, directory: nil, name: "Safari")
+        let browserURL = URL(string: "https://docs.example.com/guide?tab=1")!
+        let browserDestinations: [ChooserDestination] = [.browser(rave), .browser(personal), .browser(joe), .browser(safari)]
+
+        var browserChosen: [ChooserDestination] = []
+        var browserClosedCount = 0
+        controller.configure(
+            url: browserURL,
+            destinations: browserDestinations,
+            issues: [],
+            suggestedProfileID: "chrome:Profile 8",
+            choose: { _, dest in browserChosen.append(dest) },
+            closed: { _ in browserClosedCount += 1 }
+        )
+
+        XCTAssertTrue(controller.window === originalWindow)
+        XCTAssertNotEqual(controller.requestID, mailtoRequestID)
+        XCTAssertTrue(controller.shouldCloseOnResignKey)
+        XCTAssertEqual(originalWindow.title, "Choose a browser")
+        XCTAssertEqual(originalWindow.contentLayoutRect.size, NSSize(width: 296, height: 184))
+
+        originalWindow.contentView?.layoutSubtreeIfNeeded()
+        scroll.documentView?.layoutSubtreeIfNeeded()
+
+        let browserFooterLabels = allSubviews(of: try XCTUnwrap(originalWindow.contentView)).compactMap { $0 as? NSTextField }
+        XCTAssertEqual(browserFooterLabels.first { $0.identifier?.rawValue == "footer-primary" }?.stringValue, "docs.example.com")
+        XCTAssertEqual(browserFooterLabels.first { $0.identifier?.rawValue == "footer-detail" }?.stringValue, "/guide?tab=1")
+
+        let browserRows = try XCTUnwrap((scroll.documentView as? NSStackView)?.arrangedSubviews.compactMap { $0 as? NSButton })
+        XCTAssertEqual(browserRows.count, 4)
+        XCTAssertEqual(browserRows.compactMap { row in
+            allSubviews(of: row).compactMap { $0 as? NSTextField }.first { $0.identifier?.rawValue == "browser" }?.stringValue
+        }, ["Chrome", "Edge", "Chrome", "Safari"])
+        XCTAssertEqual(browserRows.compactMap { row in
+            allSubviews(of: row).compactMap { $0 as? NSTextField }.first { $0.identifier?.rawValue == "profile" }?.stringValue
+        }, ["RAVE Yoga", "Personal", "JOE", ""])
+        XCTAssertNil(allSubviews(of: browserRows[0]).compactMap { $0 as? NSTextField }.first { $0.identifier?.rawValue == "mailto-title" })
+        XCTAssertEqual(allSubviews(of: browserRows[0]).compactMap { $0 as? NSTextField }.first { $0.identifier?.rawValue == "suggested" }?.stringValue, "suggested")
+        XCTAssertNil(allSubviews(of: browserRows[1]).compactMap { $0 as? NSTextField }.first { $0.identifier?.rawValue == "suggested" })
+        let reusedRow0Icon = try XCTUnwrap(allSubviews(of: browserRows[0]).compactMap { $0 as? NSImageView }.first)
+        XCTAssertNil(reusedRow0Icon.contentTintColor, "Tint from previous Copy address row must be cleared")
+
+        // Pressing Return triggers the browser callback, not the prior mailto callback
+        XCTAssertTrue(viewController.handleKeyDown(keyCode: 36, characters: "\r"))
+        XCTAssertEqual(browserChosen, [.browser(rave)])
+        XCTAssertTrue(mailtoChosen.isEmpty)
+
+        // Reuse again for a host-only browser URL without suggestion (1-line footer, no badge)
+        controller.configure(
+            url: URL(string: "https://example.com/")!,
+            destinations: [.browser(personal), .browser(joe), .browser(safari)],
+            issues: [],
+            suggestedProfileID: nil,
+            choose: { _, dest in browserChosen.append(dest) },
+            closed: { _ in browserClosedCount += 1 }
+        )
+        originalWindow.contentView?.layoutSubtreeIfNeeded()
+        XCTAssertEqual(originalWindow.contentLayoutRect.size, NSSize(width: 296, height: 137))
+        let hostOnlyLabels = allSubviews(of: try XCTUnwrap(originalWindow.contentView)).compactMap { $0 as? NSTextField }
+        XCTAssertEqual(hostOnlyLabels.first { $0.identifier?.rawValue == "footer-primary" }?.stringValue, "example.com")
+        XCTAssertNil(hostOnlyLabels.first { $0.identifier?.rawValue == "footer-detail" })
+        let hostOnlyRows = try XCTUnwrap((scroll.documentView as? NSStackView)?.arrangedSubviews.compactMap { $0 as? NSButton })
+        XCTAssertNil(allSubviews(of: hostOnlyRows[0]).compactMap { $0 as? NSTextField }.first { $0.identifier?.rawValue == "suggested" })
+
+        // Reuse back to mailto without subject and verify Copy address text reset from prior Copied state
+        let mailtoNoSubject = try XCTUnwrap(MailtoLink.parse(URL(string: "mailto:alice@example.com")!))
+        controller.configure(
+            mailto: mailtoNoSubject,
+            destinations: mailtoDestinations,
+            choose: { _, dest in mailtoChosen.append(dest) },
+            closed: { _ in mailtoClosedCount += 1 }
+        )
+        originalWindow.contentView?.layoutSubtreeIfNeeded()
+        XCTAssertEqual(originalWindow.contentLayoutRect.size, NSSize(width: 296, height: 137))
+        let secondMailtoLabels = allSubviews(of: try XCTUnwrap(originalWindow.contentView)).compactMap { $0 as? NSTextField }
+        XCTAssertEqual(secondMailtoLabels.first { $0.identifier?.rawValue == "footer-primary" }?.stringValue, "alice@example.com")
+        XCTAssertNil(secondMailtoLabels.first { $0.identifier?.rawValue == "footer-detail" })
+        let secondMailtoRows = try XCTUnwrap((scroll.documentView as? NSStackView)?.arrangedSubviews.compactMap { $0 as? NSButton })
+        XCTAssertEqual(allSubviews(of: secondMailtoRows[0]).compactMap { $0 as? NSTextField }.first { $0.identifier?.rawValue == "mailto-title" }?.stringValue, "Copy address")
+        XCTAssertEqual(allSubviews(of: secondMailtoRows[0]).compactMap { $0 as? NSTextField }.first { $0.identifier?.rawValue == "mailto-subtitle" }?.stringValue, "↩")
+
+        controller.dismiss()
+        XCTAssertEqual(mailtoClosedCount, 2)
+        XCTAssertEqual(browserClosedCount, 0)
+    }
+
     @MainActor private func allSubviews(of view: NSView) -> [NSView] {
         [view] + view.subviews.flatMap { allSubviews(of: $0) }
     }

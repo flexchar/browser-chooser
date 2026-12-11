@@ -249,6 +249,13 @@ final class PerformanceCorrectnessTests: XCTestCase {
         XCTAssertEqual(first.size, NSSize(width: 20, height: 20))
         XCTAssertTrue(first.representations.contains { $0 is NSBitmapImageRep })
         XCTAssertTrue(first === second)
+
+        let mailURL = try XCTUnwrap(AppAssetCache.shared.appURL(forBundleIdentifier: MailtoConfiguration.appleMailBundleID))
+        let mailByBundle = try XCTUnwrap(AppAssetCache.shared.icon(forBundleIdentifier: MailtoConfiguration.appleMailBundleID))
+        let mailByPath = try XCTUnwrap(AppAssetCache.shared.icon(forAppPath: mailURL.path))
+        XCTAssertEqual(mailByBundle.size, NSSize(width: 20, height: 20))
+        XCTAssertTrue(mailByBundle.representations.contains { $0 is NSBitmapImageRep })
+        XCTAssertTrue(mailByBundle === mailByPath)
     }
 }
 
