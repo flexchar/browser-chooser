@@ -3,6 +3,7 @@ import AppKit
 @MainActor
 final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private let store: RoutingRuleStore
+    private let guardSettings: PhishingGuardSettings
     private let profiles: [BrowserProfile]
     private let closed: @MainActor () -> Void
     private let hostField = NSTextField()
@@ -12,13 +13,22 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private let enabledButton = NSButton(checkboxWithTitle: "Enabled", target: nil, action: nil)
     private let errorLabel = NSTextField(labelWithString: "")
     private let rulesStack = NSStackView()
+    private let phishingGuardEnabledButton = NSButton(checkboxWithTitle: "Enable phishing guard (offline)", target: nil, action: nil)
+    private let phishingGuardRDAPButton = NSButton(checkboxWithTitle: "Check domain age online (sends only the domain to rdap.org)", target: nil, action: nil)
     private var editingID: String?
 
-    init(store: RoutingRuleStore, profiles: [BrowserProfile], closed: @escaping @MainActor () -> Void) {
+    init(
+        store: RoutingRuleStore,
+        profiles: [BrowserProfile],
+        guardSettings: PhishingGuardSettings = PhishingGuardSettings(),
+        closed: @escaping @MainActor () -> Void
+    ) {
         self.store = store
+        self.guardSettings = guardSettings
         self.profiles = profiles
         self.closed = closed
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 520), styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 520), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+        window.minSize = NSSize(width: 560, height: 520)
         window.title = "Routing settings"
         window.center()
         super.init(window: window)
@@ -49,7 +59,23 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         scroll.hasVerticalScroller = true
         scroll.drawsBackground = false
         scroll.documentView = rulesStack
-        for view in [heading, hint, matchPicker, hostField, pathHint, pathField, profilePicker, enabledButton, saveButton, cancelButton, errorLabel, scroll] {
+
+        let guardSeparator = NSBox()
+        guardSeparator.boxType = .separator
+        let guardHeading = NSTextField(labelWithString: "Phishing guard")
+        guardHeading.font = .systemFont(ofSize: 14, weight: .semibold)
+        phishingGuardEnabledButton.target = self
+        phishingGuardEnabledButton.action = #selector(phishingGuardEnabledChanged)
+        phishingGuardEnabledButton.identifier = NSUserInterfaceItemIdentifier("settings-phishing-guard-enabled")
+        phishingGuardEnabledButton.state = guardSettings.isEnabled ? .on : .off
+
+        phishingGuardRDAPButton.target = self
+        phishingGuardRDAPButton.action = #selector(phishingGuardRDAPChanged)
+        phishingGuardRDAPButton.identifier = NSUserInterfaceItemIdentifier("settings-phishing-guard-rdap")
+        phishingGuardRDAPButton.state = guardSettings.checkDomainAgeOnline ? .on : .off
+        phishingGuardRDAPButton.isEnabled = guardSettings.isEnabled
+
+        for view in [heading, hint, matchPicker, hostField, pathHint, pathField, profilePicker, enabledButton, saveButton, cancelButton, errorLabel, scroll, guardSeparator, guardHeading, phishingGuardEnabledButton, phishingGuardRDAPButton] {
             view.translatesAutoresizingMaskIntoConstraints = false
             content.addSubview(view)
         }
@@ -66,8 +92,19 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             cancelButton.leadingAnchor.constraint(equalTo: saveButton.trailingAnchor, constant: 10), cancelButton.centerYAnchor.constraint(equalTo: saveButton.centerYAnchor),
             errorLabel.leadingAnchor.constraint(equalTo: heading.leadingAnchor), errorLabel.topAnchor.constraint(equalTo: saveButton.bottomAnchor, constant: 8),
             scroll.leadingAnchor.constraint(equalTo: heading.leadingAnchor), scroll.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -22),
-            scroll.topAnchor.constraint(equalTo: errorLabel.bottomAnchor, constant: 12), scroll.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -18),
-            rulesStack.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor)
+            scroll.topAnchor.constraint(equalTo: errorLabel.bottomAnchor, constant: 12),
+            scroll.bottomAnchor.constraint(equalTo: guardSeparator.topAnchor, constant: -14),
+            rulesStack.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
+
+            guardSeparator.leadingAnchor.constraint(equalTo: heading.leadingAnchor),
+            guardSeparator.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -22),
+            guardSeparator.bottomAnchor.constraint(equalTo: guardHeading.topAnchor, constant: -12),
+            guardHeading.leadingAnchor.constraint(equalTo: heading.leadingAnchor),
+            guardHeading.bottomAnchor.constraint(equalTo: phishingGuardEnabledButton.topAnchor, constant: -8),
+            phishingGuardEnabledButton.leadingAnchor.constraint(equalTo: heading.leadingAnchor),
+            phishingGuardEnabledButton.bottomAnchor.constraint(equalTo: phishingGuardRDAPButton.topAnchor, constant: -6),
+            phishingGuardRDAPButton.leadingAnchor.constraint(equalTo: heading.leadingAnchor),
+            phishingGuardRDAPButton.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -18)
         ])
         enabledButton.state = .on
         reloadList()
@@ -80,6 +117,16 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         return profiles[profilePicker.indexOfSelectedItem].id
     }
     var validationMessage: String? { errorLabel.isHidden ? nil : errorLabel.stringValue }
+
+    @objc private func phishingGuardEnabledChanged() {
+        let enabled = phishingGuardEnabledButton.state == .on
+        guardSettings.isEnabled = enabled
+        phishingGuardRDAPButton.isEnabled = enabled
+    }
+
+    @objc private func phishingGuardRDAPChanged() {
+        guardSettings.checkDomainAgeOnline = phishingGuardRDAPButton.state == .on
+    }
 
     @objc private func saveRule() {
         do {

@@ -155,11 +155,23 @@ struct RoutingDestination {
     let isSafeLink: Bool
 }
 
+enum SafeLinkInspectionResult: Equatable {
+    case notSafeLink
+    case unwrapped(URL)
+    case nonWebScheme(String)
+    case unreadable
+}
+
 enum SafeLinkRouting {
     private static let outlookHost = "safelinks.protection.outlook.com"
     private static let teamsStaticSuffix = ".static.microsoft"
     private static let teamsLegacyHost = "statics.teams.cdn.office.net"
     private static let preferredJSONURLKeys = ["url", "targeturl", "u", "href", "link", "destination", "originalurl"]
+
+    private enum ParsedInspectionTarget {
+        case webURL(URL)
+        case nonWebScheme(String)
+    }
 
     static func destination(for original: URL) -> RoutingDestination? {
         guard let originalHost = original.host?.lowercased() else {
@@ -172,6 +184,170 @@ enum SafeLinkRouting {
             return teamsDestination(for: original)
         }
         return RoutingDestination(url: original, isSafeLink: false)
+    }
+
+    static func isGenuineSafeLinkWrapper(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https",
+              url.user == nil, url.password == nil,
+              url.port == nil || url.port == 443,
+              let host = url.host?.lowercased() else {
+            return false
+        }
+        return isOutlookSafeLinkHost(host) || isTeamsSafeLink(url, lowercasedHost: host)
+    }
+
+    /// Permissively unwraps a genuine Outlook/Teams Safe Links wrapper for phishing inspection only.
+    /// Allows non-root Outlook paths, case-insensitive `url`/`URL`, userinfo/IDN targets, and up to `maxHops` nested hops.
+    static func inspect(for original: URL, maxHops: Int = 2) -> SafeLinkInspectionResult {
+        guard isGenuineSafeLinkWrapper(original) else {
+            return .notSafeLink
+        }
+        var current = original
+        for _ in 0..<max(1, maxHops) {
+            guard let host = current.host?.lowercased() else { return .unreadable }
+            let parsed: ParsedInspectionTarget?
+            if isOutlookSafeLinkHost(host) {
+                parsed = outlookInspectionTarget(for: current)
+            } else if isTeamsSafeLink(current, lowercasedHost: host) {
+                parsed = teamsInspectionTarget(for: current)
+            } else {
+                return .unwrapped(current)
+            }
+
+            switch parsed {
+            case .none:
+                return .unreadable
+            case .nonWebScheme(let scheme):
+                return .nonWebScheme(scheme)
+            case .webURL(let nextURL):
+                if isGenuineSafeLinkWrapper(nextURL) {
+                    current = nextURL
+                } else {
+                    return .unwrapped(nextURL)
+                }
+            }
+        }
+        return .unreadable
+    }
+
+    private static func outlookInspectionTarget(for original: URL) -> ParsedInspectionTarget? {
+        guard let components = URLComponents(url: original, resolvingAgainstBaseURL: false),
+              let queryItems = components.queryItems else { return nil }
+        let destinations = queryItems.filter { $0.name.lowercased() == "url" }
+        guard destinations.count == 1,
+              let value = destinations[0].value, !value.isEmpty else { return nil }
+        return parseInspectionTarget(from: value)
+    }
+
+    private static func teamsInspectionTarget(for original: URL) -> ParsedInspectionTarget? {
+        guard let components = URLComponents(url: original, resolvingAgainstBaseURL: false),
+              let queryItems = components.queryItems, !queryItems.isEmpty else { return nil }
+
+        let urlItems = queryItems.filter { $0.name.lowercased() == "url" }
+        if !urlItems.isEmpty {
+            guard urlItems.count == 1, let value = urlItems[0].value, !value.isEmpty else { return nil }
+            return extractTeamsInspectionTarget(from: value)
+        }
+
+        let uItems = queryItems.filter { $0.name.lowercased() == "u" }
+        if !uItems.isEmpty {
+            guard uItems.count == 1, let value = uItems[0].value, !value.isEmpty else { return nil }
+            return extractTeamsInspectionTarget(from: value)
+        }
+
+        for item in queryItems {
+            guard let value = item.value, !value.isEmpty,
+                  let target = extractTeamsInspectionTarget(from: value) else { continue }
+            if case .webURL(let url) = target,
+               item.name.lowercased() == "dest",
+               url.path.lowercased().contains("geturlreputation") {
+                continue
+            }
+            return target
+        }
+        return nil
+    }
+
+    private static func extractTeamsInspectionTarget(from rawValue: String) -> ParsedInspectionTarget? {
+        if let direct = parseInspectionTarget(from: rawValue) {
+            return direct
+        }
+        if let decodedData = decodeBase64(rawValue) {
+            if let text = String(data: decodedData, encoding: .utf8),
+               let target = parseInspectionTarget(from: text) {
+                return target
+            }
+            if let object = try? JSONSerialization.jsonObject(with: decodedData) as? [String: Any],
+               let jsonTarget = extractInspectionTarget(fromDictionary: object, depth: 0) {
+                return jsonTarget
+            }
+        }
+        return nil
+    }
+
+    private static func extractInspectionTarget(fromDictionary dict: [String: Any], depth: Int) -> ParsedInspectionTarget? {
+        guard depth <= 2 else { return nil }
+        let lowercasedMap = Dictionary(
+            dict.map { ($0.key.lowercased(), $0.value) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        for key in preferredJSONURLKeys {
+            if let value = lowercasedMap[key] as? String, let target = parseInspectionTarget(from: value) {
+                return target
+            }
+        }
+        for key in dict.keys.sorted() {
+            if let value = dict[key] as? String, let target = parseInspectionTarget(from: value) {
+                return target
+            }
+        }
+        for key in dict.keys.sorted() {
+            if let nested = dict[key] as? [String: Any],
+               let target = extractInspectionTarget(fromDictionary: nested, depth: depth + 1) {
+                return target
+            }
+        }
+        return nil
+    }
+
+    private static func parseInspectionTarget(from rawValue: String) -> ParsedInspectionTarget? {
+        if let direct = parseSingleInspectionTarget(rawValue) {
+            return direct
+        }
+        if rawValue.contains("%"),
+           let decoded = rawValue.removingPercentEncoding,
+           decoded != rawValue {
+            return parseSingleInspectionTarget(decoded)
+        }
+        return nil
+    }
+
+    private static func parseSingleInspectionTarget(_ value: String) -> ParsedInspectionTarget? {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let colonIndex = trimmed.firstIndex(of: ":") {
+            let prefix = trimmed[..<colonIndex]
+            let isValidScheme = !prefix.isEmpty
+                && (prefix.first?.isASCII == true && prefix.first?.isLetter == true)
+                && prefix.utf8.allSatisfy { byte in
+                    (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) ||
+                    (byte >= 48 && byte <= 57) || byte == 43 || byte == 45 || byte == 46
+                }
+            if isValidScheme {
+                let scheme = prefix.lowercased()
+                if scheme != "http" && scheme != "https" {
+                    return .nonWebScheme(scheme)
+                }
+            }
+        }
+        guard trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
+              let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host, !host.isEmpty else {
+            return nil
+        }
+        return .webURL(url)
     }
 
     private static func outlookDestination(for original: URL) -> RoutingDestination? {

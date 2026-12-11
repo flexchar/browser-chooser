@@ -469,6 +469,42 @@ final class PerformanceBenchmarks: XCTestCase {
         }
         rows.append(("Chooser offscreen 11<->12 resize (fresh vs reuse)", beforeChooser, afterChooserSwitch))
 
+        // 5. PhishingGuard evaluation (fresh init+eval vs pre-warmed guard + salted SeenDomainStore)
+        let guardSuite = "bench.browserchooser.guard.\(UUID().uuidString)"
+        let guardDefaults = UserDefaults(suiteName: guardSuite)!
+        defer { guardDefaults.removePersistentDomain(forName: guardSuite) }
+        let guardSettings = PhishingGuardSettings(defaults: guardDefaults)
+        let guardStore = SeenDomainStore(
+            fileURL: tempDir.appendingPathComponent("bench-seen.json"),
+            settings: guardSettings
+        )
+        guardStore.record(registrableDomain: "example.org")
+        guardStore.warmUp()
+
+        let typicalURL = URL(string: "https://docs.example.org/workspace/items/42?ref=internal")!
+        let phishURL = URL(string: "https://micros0ft-security.com/account/verify?id=abc")!
+        let prewarmedGuard = PhishingGuard()
+
+        let beforeGuardTypical = measureStats {
+            let fresh = PhishingGuard()
+            _ = fresh.evaluate(url: typicalURL, seenStore: guardStore)
+        }
+        let afterGuardTypical = measureStats {
+            _ = prewarmedGuard.evaluate(url: typicalURL, seenStore: guardStore)
+        }
+        rows.append(("PhishingGuard typical URL (fresh vs prewarmed)", beforeGuardTypical, afterGuardTypical))
+
+        let beforeGuardPhish = measureStats {
+            let fresh = PhishingGuard()
+            _ = fresh.evaluate(url: phishURL, seenStore: guardStore)
+        }
+        let afterGuardPhish = measureStats {
+            _ = prewarmedGuard.evaluate(url: phishURL, seenStore: guardStore)
+        }
+        rows.append(("PhishingGuard lookalike URL (fresh vs prewarmed)", beforeGuardPhish, afterGuardPhish))
+
+        XCTAssertLessThan(afterGuardTypical.median, 0.3, "Prewarmed PhishingGuard median must be under 0.3 ms")
+
         print("\n=== Browser Chooser Headless Benchmarks (ms, N=30) ===")
         print("| Benchmark | Before Cold | Before Med | Before p95 | After Cold | After Med | After p95 | Speedup (Med) |")
         print("|---|---:|---:|---:|---:|---:|---:|---:|")

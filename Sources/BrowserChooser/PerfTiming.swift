@@ -70,6 +70,8 @@ struct PerfTimer: Sendable {
         mode: OpenMode,
         profilesMs: Double,
         rulesMs: Double,
+        guardMs: Double = 0,
+        guardSignals: Int = 0,
         destMs: Double,
         uiMs: Double,
         showMs: Double,
@@ -81,11 +83,13 @@ struct PerfTimer: Sendable {
     ) {
         guard enabled else { return }
         var line = String(
-            format: "[browser-chooser timing] path=%@ mode=%@ profiles_ms=%.3f rules_ms=%.3f dest_ms=%.3f ui_ms=%.3f show_ms=%.3f total_ms=%.3f rows=%d profile_cache=%@ panel_reuse=%@",
+            format: "[browser-chooser timing] path=%@ mode=%@ profiles_ms=%.3f rules_ms=%.3f guard_ms=%.3f guard_signals=%d dest_ms=%.3f ui_ms=%.3f show_ms=%.3f total_ms=%.3f rows=%d profile_cache=%@ panel_reuse=%@",
             PathKind.open.rawValue,
             mode.rawValue,
             profilesMs,
             rulesMs,
+            guardMs,
+            guardSignals,
             destMs,
             uiMs,
             showMs,
