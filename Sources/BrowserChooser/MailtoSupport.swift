@@ -152,10 +152,13 @@ struct MailtoAvailability: Equatable, Sendable {
     let edgeAvailable: Bool
     let outlookURL: URL?
 
-    @MainActor static func detect(fileManager: FileManager = .default) -> MailtoAvailability {
+    @MainActor static func detect(
+        fileManager: FileManager = .default,
+        assetCache: AppAssetCache = .shared
+    ) -> MailtoAvailability {
         let protonURL = existingAppURL(atPath: MailtoConfiguration.protonMailPath, fileManager: fileManager)
-        let appleURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: MailtoConfiguration.appleMailBundleID)
-        let edgeAvailable = NSWorkspace.shared.urlForApplication(withBundleIdentifier: BrowserKind.edge.bundleIdentifier) != nil
+        let appleURL = assetCache.appURL(forBundleIdentifier: MailtoConfiguration.appleMailBundleID)
+        let edgeAvailable = assetCache.isAvailable(bundleIdentifier: BrowserKind.edge.bundleIdentifier)
         let outlookURL = existingAppURL(atPath: MailtoConfiguration.outlookPath, fileManager: fileManager)
         return MailtoAvailability(
             protonMailURL: protonURL,
@@ -237,7 +240,11 @@ enum MailtoLauncher {
     typealias WritePasteboard = @MainActor (String) -> Void
 
     @MainActor static func openWithApp(_ url: URL, appURL: URL, completion: @escaping @MainActor (Result<Void, Error>) -> Void) {
+        if #available(macOS 14.0, *), let bundleID = Bundle(url: appURL)?.bundleIdentifier {
+            NSApp.yieldActivation(toApplicationWithBundleIdentifier: bundleID)
+        }
         let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = true
         NSWorkspace.shared.open([url], withApplicationAt: appURL, configuration: configuration) { _, error in
             Task { @MainActor in
                 if let error { completion(.failure(error)) }

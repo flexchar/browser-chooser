@@ -45,8 +45,9 @@ enum ProfileHints {
 
     static func suggestedProfileID(for url: URL,
                                    profiles: [BrowserProfile],
+                                   resolvedDestination: RoutingDestination? = nil,
                                    hints: [ProfileHint] = defaultHints) -> String? {
-        guard let target = SafeLinkRouting.destination(for: url),
+        guard let target = resolvedDestination ?? SafeLinkRouting.destination(for: url),
               let scheme = target.url.scheme?.lowercased(),
               ["http", "https"].contains(scheme) else { return nil }
 
