@@ -156,12 +156,25 @@ struct RoutingDestination {
 }
 
 enum SafeLinkRouting {
-    private static let host = "safelinks.protection.outlook.com"
+    private static let outlookHost = "safelinks.protection.outlook.com"
+    private static let teamsStaticSuffix = ".static.microsoft"
+    private static let teamsLegacyHost = "statics.teams.cdn.office.net"
+    private static let preferredJSONURLKeys = ["url", "targeturl", "u", "href", "link", "destination", "originalurl"]
 
     static func destination(for original: URL) -> RoutingDestination? {
-        guard let originalHost = original.host?.lowercased(), isSafeLinkHost(originalHost) else {
+        guard let originalHost = original.host?.lowercased() else {
             return RoutingDestination(url: original, isSafeLink: false)
         }
+        if isOutlookSafeLinkHost(originalHost) {
+            return outlookDestination(for: original)
+        }
+        if isTeamsSafeLink(original, lowercasedHost: originalHost) {
+            return teamsDestination(for: original)
+        }
+        return RoutingDestination(url: original, isSafeLink: false)
+    }
+
+    private static func outlookDestination(for original: URL) -> RoutingDestination? {
         guard original.scheme?.lowercased() == "https",
               original.user == nil, original.password == nil,
               original.port == nil || original.port == 443,
@@ -170,13 +183,142 @@ enum SafeLinkRouting {
               let queryItems = components.queryItems else { return nil }
         let destinations = queryItems.filter { $0.name.lowercased() == "url" }
         guard destinations.count == 1, destinations[0].name == "url",
-              let value = destinations[0].value, !value.isEmpty, validTargetText(value),
+              let value = destinations[0].value,
+              let target = validatedTargetURL(from: value) else { return nil }
+        return RoutingDestination(url: target, isSafeLink: true)
+    }
+
+    private static func teamsDestination(for original: URL) -> RoutingDestination? {
+        guard original.scheme?.lowercased() == "https",
+              original.user == nil, original.password == nil,
+              original.port == nil || original.port == 443,
+              let components = URLComponents(url: original, resolvingAgainstBaseURL: false),
+              let queryItems = components.queryItems, !queryItems.isEmpty else { return nil }
+
+        let urlItems = queryItems.filter { $0.name.lowercased() == "url" }
+        if !urlItems.isEmpty {
+            guard urlItems.count == 1,
+                  let value = urlItems[0].value, !value.isEmpty,
+                  let target = extractTeamsTargetURL(from: value) else { return nil }
+            return RoutingDestination(url: target, isSafeLink: true)
+        }
+
+        let uItems = queryItems.filter { $0.name.lowercased() == "u" }
+        if !uItems.isEmpty {
+            guard uItems.count == 1,
+                  let value = uItems[0].value, !value.isEmpty,
+                  let target = extractTeamsTargetURL(from: value) else { return nil }
+            return RoutingDestination(url: target, isSafeLink: true)
+        }
+
+        for item in queryItems {
+            guard let value = item.value, !value.isEmpty,
+                  let target = extractTeamsTargetURL(from: value) else { continue }
+            if item.name.lowercased() == "dest" && target.path.lowercased().contains("geturlreputation") {
+                continue
+            }
+            return RoutingDestination(url: target, isSafeLink: true)
+        }
+
+        return nil
+    }
+
+    private static func extractTeamsTargetURL(from rawValue: String) -> URL? {
+        if let direct = validatedTargetURL(from: rawValue) {
+            return direct
+        }
+        if rawValue.contains("%"),
+           let decoded = rawValue.removingPercentEncoding,
+           decoded != rawValue,
+           let target = validatedTargetURL(from: decoded) {
+            return target
+        }
+        if let decodedData = decodeBase64(rawValue) {
+            if let text = String(data: decodedData, encoding: .utf8) {
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let target = validatedTargetURL(from: trimmed) {
+                    return target
+                }
+                if trimmed.contains("%"),
+                   let percentDecoded = trimmed.removingPercentEncoding,
+                   percentDecoded != trimmed,
+                   let target = validatedTargetURL(from: percentDecoded) {
+                    return target
+                }
+            }
+            if let jsonTarget = extractTargetURLFromJSON(decodedData) {
+                return jsonTarget
+            }
+        }
+        return nil
+    }
+
+    private static func decodeBase64(_ input: String) -> Data? {
+        guard input.count >= 8, input.utf8.allSatisfy({ byte in
+            (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) ||
+            (byte >= 48 && byte <= 57) || byte == 43 || byte == 47 ||
+            byte == 45 || byte == 95 || byte == 61
+        }) else { return nil }
+        var normalized = input
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        let remainder = normalized.count % 4
+        if remainder == 1 { return nil }
+        if remainder > 0 {
+            normalized += String(repeating: "=", count: 4 - remainder)
+        }
+        return Data(base64Encoded: normalized)
+    }
+
+    private static func extractTargetURLFromJSON(_ data: Data) -> URL? {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        return extractTargetURL(fromDictionary: object, depth: 0)
+    }
+
+    private static func extractTargetURL(fromDictionary dict: [String: Any], depth: Int) -> URL? {
+        guard depth <= 2 else { return nil }
+        let lowercasedMap = Dictionary(
+            dict.map { ($0.key.lowercased(), $0.value) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        for key in preferredJSONURLKeys {
+            if let value = lowercasedMap[key] as? String, let target = extractJSONStringTarget(value) {
+                return target
+            }
+        }
+        for key in dict.keys.sorted() {
+            if let value = dict[key] as? String, let target = extractJSONStringTarget(value) {
+                return target
+            }
+        }
+        for key in dict.keys.sorted() {
+            if let nested = dict[key] as? [String: Any],
+               let target = extractTargetURL(fromDictionary: nested, depth: depth + 1) {
+                return target
+            }
+        }
+        return nil
+    }
+
+    private static func extractJSONStringTarget(_ value: String) -> URL? {
+        if let direct = validatedTargetURL(from: value) { return direct }
+        if value.contains("%"),
+           let decoded = value.removingPercentEncoding,
+           decoded != value {
+            return validatedTargetURL(from: decoded)
+        }
+        return nil
+    }
+
+    private static func validatedTargetURL(from value: String) -> URL? {
+        guard !value.isEmpty, validTargetText(value),
               let target = URL(string: value),
               let scheme = target.scheme?.lowercased(), ["http", "https"].contains(scheme),
               target.user == nil, target.password == nil,
               let targetHost = target.host, RuleRouting.normalizedHost(targetHost) != nil,
-              !isSafeLinkHost(targetHost.lowercased()) else { return nil }
-        return RoutingDestination(url: target, isSafeLink: true)
+              !isOutlookSafeLinkHost(targetHost.lowercased()),
+              !isTeamsSafeLink(target, lowercasedHost: targetHost.lowercased()) else { return nil }
+        return target
     }
 
     private static func validTargetText(_ value: String) -> Bool {
@@ -191,9 +333,20 @@ enum SafeLinkRouting {
         return true
     }
 
-    private static func isSafeLinkHost(_ candidate: String) -> Bool {
+    private static func isOutlookSafeLinkHost(_ candidate: String) -> Bool {
         guard let normalized = RuleRouting.normalizedHost(candidate), normalized == candidate else { return false }
-        return normalized == host || normalized.hasSuffix("." + host)
+        return normalized == outlookHost || normalized.hasSuffix("." + outlookHost)
+    }
+
+    private static func isTeamsSafeLinkHost(_ candidate: String) -> Bool {
+        guard let normalized = RuleRouting.normalizedHost(candidate), normalized == candidate else { return false }
+        return normalized == teamsLegacyHost || normalized.hasSuffix(teamsStaticSuffix)
+    }
+
+    private static func isTeamsSafeLink(_ url: URL, lowercasedHost: String) -> Bool {
+        guard isTeamsSafeLinkHost(lowercasedHost) else { return false }
+        let path = url.path.lowercased()
+        return path.contains("/safelinks/") && path.contains("atp-safelinks.html")
     }
 }
 
