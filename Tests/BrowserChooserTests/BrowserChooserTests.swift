@@ -636,4 +636,413 @@ final class BrowserChooserTests: XCTestCase {
         XCTAssertEqual(fallbacks[0].0, page)
         XCTAssertTrue(fallbacks[0].1.contains { $0.contains("saved route is paused") })
     }
+
+    // MARK: - Feature 1: URL Formatting & Footer
+
+    func testURLDisplayFormatterSplitsRegistrableDomainAndPublicSuffixes() {
+        XCTAssertEqual(
+            URLDisplayFormatter.splitHost("example.com"),
+            HostDisplayParts(prefix: "", registrableDomain: "example.com", suffix: "")
+        )
+        XCTAssertEqual(
+            URLDisplayFormatter.splitHost("docs.sub.example.com"),
+            HostDisplayParts(prefix: "docs.sub.", registrableDomain: "example.com", suffix: "")
+        )
+        XCTAssertEqual(
+            URLDisplayFormatter.splitHost("shop.rave-yoga.co.uk"),
+            HostDisplayParts(prefix: "shop.", registrableDomain: "rave-yoga.co.uk", suffix: "")
+        )
+        XCTAssertEqual(
+            URLDisplayFormatter.splitHost("localhost", port: 3000),
+            HostDisplayParts(prefix: "", registrableDomain: "localhost", suffix: ":3000")
+        )
+        XCTAssertEqual(
+            URLDisplayFormatter.splitHost("127.0.0.1"),
+            HostDisplayParts(prefix: "", registrableDomain: "127.0.0.1", suffix: "")
+        )
+    }
+
+    func testURLDisplayFormatterShowsPathQueryAndSafeLinkWrappedLabel() {
+        let hostOnly = URLDisplayFormatter.footer(for: URL(string: "https://example.com/")!)
+        XCTAssertEqual(hostOnly.primary, .host(HostDisplayParts(prefix: "", registrableDomain: "example.com", suffix: "")))
+        XCTAssertNil(hostOnly.detail)
+        XCTAssertFalse(hostOnly.hasDetailLine)
+        XCTAssertFalse(hostOnly.isWrapped)
+
+        let withPath = URLDisplayFormatter.footer(for: URL(string: "https://docs.example.com/guide/start?tab=mac&q=hello%20world#top")!)
+        XCTAssertEqual(withPath.primary, .host(HostDisplayParts(prefix: "docs.", registrableDomain: "example.com", suffix: "")))
+        XCTAssertEqual(withPath.detail, "/guide/start?tab=mac&q=hello world#top")
+        XCTAssertTrue(withPath.hasDetailLine)
+        XCTAssertTrue(withPath.tooltip.contains("https://docs.example.com/guide/start?tab=mac&q=hello%20world#top"))
+
+        let wrappedWithPath = URLDisplayFormatter.footer(for: safeLink("https://docs.example.com/guide?id=1"))
+        XCTAssertEqual(wrappedWithPath.primary, .host(HostDisplayParts(prefix: "docs.", registrableDomain: "example.com", suffix: "")))
+        XCTAssertTrue(wrappedWithPath.isWrapped)
+        XCTAssertEqual(wrappedWithPath.detail, "wrapped · /guide?id=1")
+        XCTAssertTrue(wrappedWithPath.tooltip.contains("https://docs.example.com/guide?id=1"))
+        XCTAssertTrue(wrappedWithPath.tooltip.contains("safelinks.protection.outlook.com"))
+
+        let wrappedHostOnly = URLDisplayFormatter.footer(for: safeLink("https://example.com/"))
+        XCTAssertEqual(wrappedHostOnly.primary, .host(HostDisplayParts(prefix: "", registrableDomain: "example.com", suffix: "")))
+        XCTAssertTrue(wrappedHostOnly.isWrapped)
+        XCTAssertEqual(wrappedHostOnly.detail, "wrapped (Safe Link)")
+    }
+
+    @MainActor func testChooserWindowFooterExpandsForPathAndHighlightsRegistrableDomain() throws {
+        let profiles = [
+            BrowserProfile(browser: .edge, directory: "Default", name: "Personal"),
+            BrowserProfile(browser: .chrome, directory: "Default", name: "Work"),
+            BrowserProfile(browser: .safari, directory: nil, name: "Safari")
+        ]
+        let url = URL(string: "https://sub.example.com/docs/getting-started?page=2")!
+        let chooser = ChooserWindowController(url: url, destinations: profiles.map(ChooserDestination.browser), issues: [], choose: { _, _ in }, closed: { _ in })
+        let window = try XCTUnwrap(chooser.window)
+        window.contentView?.layoutSubtreeIfNeeded()
+        XCTAssertEqual(window.contentLayoutRect.size, NSSize(width: 296, height: 152))
+
+        let allLabels = allSubviews(of: try XCTUnwrap(window.contentView)).compactMap { $0 as? NSTextField }
+        let primary = try XCTUnwrap(allLabels.first { $0.identifier?.rawValue == "footer-primary" })
+        let detail = try XCTUnwrap(allLabels.first { $0.identifier?.rawValue == "footer-detail" })
+        XCTAssertEqual(primary.stringValue, "sub.example.com")
+        XCTAssertEqual(detail.stringValue, "/docs/getting-started?page=2")
+        XCTAssertEqual(detail.lineBreakMode, .byTruncatingMiddle)
+        XCTAssertEqual(primary.toolTip, url.absoluteString)
+        XCTAssertEqual(detail.toolTip, url.absoluteString)
+
+        let attr = primary.attributedStringValue
+        let prefixFont = attr.attribute(.font, at: 0, effectiveRange: nil) as? NSFont
+        let domainFont = attr.attribute(.font, at: 4, effectiveRange: nil) as? NSFont
+        XCTAssertNotNil(prefixFont)
+        XCTAssertNotNil(domainFont)
+        XCTAssertTrue(NSFontManager.shared.traits(of: domainFont!).contains(.boldFontMask))
+        XCTAssertFalse(NSFontManager.shared.traits(of: prefixFont!).contains(.boldFontMask))
+    }
+
+    // MARK: - Feature 2: Keyword Profile Hints
+
+    func testKeywordHintsMatchBuiltInKeywordsAndConditionalYogo() {
+        let rave = BrowserProfile(browser: .chrome, directory: "Profile 8", name: "RAVE Yoga")
+        let personal = BrowserProfile(browser: .edge, directory: "Default", name: "Personal")
+        let joe = BrowserProfile(browser: .chrome, directory: "Default", name: "JOE & THE JUICE")
+        let safari = BrowserProfile(browser: .safari, directory: nil, name: "Safari")
+        let profiles = [personal, joe, rave, safari]
+
+        for link in [
+            "https://rave-yoga.dk/classes",
+            "https://example.com/search?q=Rave%20Yoga",
+            "https://example.com/search?q=rave+yoga",
+            "https://www.klaviyo.com/campaigns",
+            "https://admin.shopify.com/store/demo",
+            "https://demo-store.myshopify.com/admin",
+            "https://app.yogo.dk/rave/schedule",
+            "https://example.com/hoover/report"
+        ] {
+            XCTAssertEqual(ProfileHints.suggestedProfileID(for: URL(string: link)!, profiles: profiles), "chrome:Profile 8", link)
+        }
+
+        // yogo without rave must NOT match RAVE Yoga
+        XCTAssertNil(ProfileHints.suggestedProfileID(for: URL(string: "https://app.yogo.dk/studio/schedule")!, profiles: profiles))
+
+        for link in [
+            "https://business.facebook.com/latest/home",
+            "https://www.facebook.com/business/tools",
+            "https://adsmanager.facebook.com/adsmanager/manage",
+            "https://tagmanager.google.com/#/home",
+            "https://analytics.google.com/analytics/web/"
+        ] {
+            XCTAssertEqual(ProfileHints.suggestedProfileID(for: URL(string: link)!, profiles: profiles), "edge:Default", link)
+        }
+
+        XCTAssertEqual(
+            ProfileHints.suggestedProfileID(for: URL(string: "https://joejuice.sharepoint.com/sites/intranet")!, profiles: profiles),
+            "chrome:Default"
+        )
+
+        // Safe Link inspects embedded destination and ignores wrapper metadata
+        let wrappedRave = safeLink("https://www.klaviyo.com/flows")
+        XCTAssertEqual(ProfileHints.suggestedProfileID(for: wrappedRave, profiles: profiles), "chrome:Profile 8")
+        let metadataOnly = URL(string: "https://eur01.safelinks.protection.outlook.com/?url=https%3A%2F%2Fexample.com%2F&data=klaviyo")!
+        XCTAssertNil(ProfileHints.suggestedProfileID(for: metadataOnly, profiles: profiles))
+
+        // Unrelated URL produces no hint
+        XCTAssertNil(ProfileHints.suggestedProfileID(for: URL(string: "https://example.com/about")!, profiles: profiles))
+    }
+
+    @MainActor func testKeywordHintsSkipUninstalledProfilesAndMarkSuggestedRowFirst() throws {
+        let personal = BrowserProfile(browser: .edge, directory: "Default", name: "Personal")
+        let joe = BrowserProfile(browser: .chrome, directory: "Default", name: "JOE")
+        let rave = BrowserProfile(browser: .chrome, directory: "Profile 8", name: "RAVE Yoga")
+        let safari = BrowserProfile(browser: .safari, directory: nil, name: "Safari")
+        let url = URL(string: "https://www.klaviyo.com/campaigns")!
+
+        // When Profile 8 is not installed, hint is skipped
+        XCTAssertNil(ProfileHints.suggestedProfileID(for: url, profiles: [personal, joe, safari]))
+
+        // When installed, Profile 8 moves to index 0 while others keep order
+        let hintID = ProfileHints.suggestedProfileID(for: url, profiles: [personal, joe, rave, safari])
+        XCTAssertEqual(hintID, "chrome:Profile 8")
+        let destinations = DestinationPresentation.destinations(for: url, profiles: [personal, joe, rave, safari], notionInstalled: false, suggestedProfileID: hintID)
+        XCTAssertEqual(destinations, [.browser(rave), .browser(personal), .browser(joe), .browser(safari)])
+
+        let chooser = ChooserWindowController(url: url, destinations: destinations, issues: [], suggestedProfileID: hintID, choose: { _, _ in }, closed: { _ in })
+        let window = try XCTUnwrap(chooser.window)
+        window.contentView?.layoutSubtreeIfNeeded()
+        let scroll = try XCTUnwrap(window.contentViewController?.view.subviews.compactMap { $0 as? NSScrollView }.first)
+        scroll.documentView?.layoutSubtreeIfNeeded()
+        let rows = try XCTUnwrap((scroll.documentView as? NSStackView)?.arrangedSubviews.compactMap { $0 as? NSButton })
+        XCTAssertEqual(rows.count, 4)
+
+        let firstShortcut = allSubviews(of: rows[0]).compactMap { $0 as? NSTextField }.first { $0.identifier?.rawValue == "shortcut" }
+        let firstProfile = allSubviews(of: rows[0]).compactMap { $0 as? NSTextField }.first { $0.identifier?.rawValue == "profile" }
+        let firstBadge = allSubviews(of: rows[0]).compactMap { $0 as? NSTextField }.first { $0.identifier?.rawValue == "suggested" }
+        let secondBadge = allSubviews(of: rows[1]).compactMap { $0 as? NSTextField }.first { $0.identifier?.rawValue == "suggested" }
+        XCTAssertEqual(firstShortcut?.stringValue, "1.")
+        XCTAssertEqual(firstProfile?.stringValue, "RAVE Yoga")
+        XCTAssertEqual(firstBadge?.stringValue, "suggested")
+        XCTAssertNil(secondBadge)
+    }
+
+    @MainActor func testSavedRoutingRulesBeatKeywordHintsAndHintsNeverAutoOpen() throws {
+        let suite = "test.browserchooser.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = RoutingRuleStore(defaults: defaults)
+        try store.save([RoutingRule(host: "www.klaviyo.com", profileID: "safari:safari")])
+
+        let rave = BrowserProfile(browser: .chrome, directory: "Profile 8", name: "RAVE Yoga")
+        let safari = BrowserProfile(browser: .safari, directory: nil, name: "Safari")
+        var opened: [(URL, String)] = []
+        var fallbacks: [URL] = []
+        let app = AppDelegate(
+            ruleStore: store,
+            profileProvider: { ([rave, safari], []) },
+            browserOpener: { url, profile, completion in
+                opened.append((url, profile.id))
+                completion(.success(()))
+            },
+            fallbackObserver: { url, _ in fallbacks.append(url) }
+        )
+
+        let ruledURL = URL(string: "https://www.klaviyo.com/campaigns")!
+        let hintedOnlyURL = URL(string: "https://admin.shopify.com/store/demo")!
+        app.application(NSApplication.shared, open: [ruledURL, hintedOnlyURL])
+
+        XCTAssertEqual(opened.count, 1, "Saved rule auto-opens; keyword hint must never auto-open")
+        XCTAssertEqual(opened[0].0, ruledURL)
+        XCTAssertEqual(opened[0].1, "safari:safari")
+        XCTAssertEqual(fallbacks, [hintedOnlyURL])
+    }
+
+    // MARK: - Feature 3: mailto: Chooser
+
+    func testMailtoParsingHandlesMultipleRecipientsSubjectBodyCcBccAndDisplayNames() throws {
+        let simple = try XCTUnwrap(MailtoLink.parse(URL(string: "mailto:alice@example.com")!))
+        XCTAssertEqual(simple.to, ["alice@example.com"])
+        XCTAssertEqual(simple.copyableAddresses, "alice@example.com")
+        XCTAssertTrue(simple.cc.isEmpty)
+        XCTAssertTrue(simple.bcc.isEmpty)
+        XCTAssertNil(simple.subject)
+        XCTAssertNil(simple.body)
+
+        let complexURL = URL(string: "MAILTO:alice@example.com,bob+tag@example.com?to=carol@example.com,alice@example.com&CC=d1@example.com,d2@example.com&bcc=secret@example.com&Subject=Hello%20World%20%2B%20More&body=Line%201%0ALine%202%20(1+1=2)")!
+        let complex = try XCTUnwrap(MailtoLink.parse(complexURL))
+        XCTAssertEqual(complex.to, ["alice@example.com", "bob+tag@example.com", "carol@example.com"])
+        XCTAssertEqual(complex.copyableAddresses, "alice@example.com, bob+tag@example.com, carol@example.com")
+        XCTAssertEqual(complex.cc, ["d1@example.com", "d2@example.com"])
+        XCTAssertEqual(complex.bcc, ["secret@example.com"])
+        XCTAssertEqual(complex.subject, "Hello World + More")
+        XCTAssertEqual(complex.body, "Line 1\nLine 2 (1+1=2)")
+
+        let displayNameURL = URL(string: "mailto:%22Smith,%20Alice%22%20%3Calice@example.com%3E,bob@example.com")!
+        let displayName = try XCTUnwrap(MailtoLink.parse(displayNameURL))
+        XCTAssertEqual(displayName.to, ["alice@example.com", "bob@example.com"])
+        XCTAssertEqual(displayName.copyableAddresses, "alice@example.com, bob@example.com")
+
+        XCTAssertNil(MailtoLink.parse(URL(string: "https://example.com")!))
+        XCTAssertNil(MailtoLink.parse(URL(string: "tel:12345678")!))
+    }
+
+    func testMailtoGmailComposeURLMappingAndPercentEncoding() throws {
+        let mailto = try XCTUnwrap(MailtoLink.parse(
+            URL(string: "mailto:alice@example.com,bob@example.com?subject=Q%26A%20%2B%20Notes%20100%25&body=Line%201%0ALine%202&cc=carol@example.com&bcc=dave@example.com")!
+        ))
+        let gmailURL = mailto.gmailComposeURL(authUser: "sender@example.com")
+        XCTAssertEqual(
+            gmailURL.absoluteString,
+            "https://mail.google.com/mail/?authuser=sender%40example.com&view=cm&fs=1&to=alice%40example.com%2Cbob%40example.com&su=Q%26A%20%2B%20Notes%20100%25&body=Line%201%0ALine%202&cc=carol%40example.com&bcc=dave%40example.com"
+        )
+
+        let minimal = try XCTUnwrap(MailtoLink.parse(URL(string: "mailto:alice@example.com")!))
+        XCTAssertEqual(
+            minimal.gmailComposeURL(authUser: "sender@example.com").absoluteString,
+            "https://mail.google.com/mail/?authuser=sender%40example.com&view=cm&fs=1&to=alice%40example.com"
+        )
+    }
+
+    func testMailtoDestinationsHideMissingAppsAndKeepCopyFirst() throws {
+        let mailto = try XCTUnwrap(MailtoLink.parse(URL(string: "mailto:alice@example.com")!))
+        let proton = URL(fileURLWithPath: "/Applications/Proton Mail.app")
+        let apple = URL(fileURLWithPath: "/System/Applications/Mail.app")
+        let outlook = URL(fileURLWithPath: "/Applications/Microsoft Outlook.app")
+
+        let all = MailtoPresentation.destinations(
+            for: mailto,
+            availability: MailtoAvailability(protonMailURL: proton, appleMailURL: apple, edgeAvailable: true, outlookURL: outlook)
+        )
+        XCTAssertEqual(all, [.copyAddress, .protonMail(appURL: proton), .appleMail(appURL: apple), .gmailInEdge, .outlook(appURL: outlook)])
+
+        let partial = MailtoPresentation.destinations(
+            for: mailto,
+            availability: MailtoAvailability(protonMailURL: nil, appleMailURL: apple, edgeAvailable: true, outlookURL: nil)
+        )
+        XCTAssertEqual(partial, [.copyAddress, .appleMail(appURL: apple), .gmailInEdge])
+
+        let noneInstalled = MailtoPresentation.destinations(
+            for: mailto,
+            availability: MailtoAvailability(protonMailURL: nil, appleMailURL: nil, edgeAvailable: false, outlookURL: nil)
+        )
+        XCTAssertEqual(noneInstalled, [.copyAddress])
+
+        let noRecipient = try XCTUnwrap(MailtoLink.parse(URL(string: "mailto:?subject=Share")!))
+        let noRecipientItems = MailtoPresentation.destinations(
+            for: noRecipient,
+            availability: MailtoAvailability(protonMailURL: nil, appleMailURL: apple, edgeAvailable: false, outlookURL: nil)
+        )
+        XCTAssertEqual(noRecipientItems, [.appleMail(appURL: apple)])
+    }
+
+    @MainActor func testMailtoLauncherDispatchesCopyNativeAppsAndGmailInEdge() throws {
+        let url = URL(string: "mailto:alice@example.com,bob@example.com?subject=Hi")!
+        let mailto = try XCTUnwrap(MailtoLink.parse(url))
+        let proton = URL(fileURLWithPath: "/Applications/Proton Mail.app")
+        let apple = URL(fileURLWithPath: "/System/Applications/Mail.app")
+        let outlook = URL(fileURLWithPath: "/Applications/Microsoft Outlook.app")
+
+        var copiedText: String?
+        var openedApps: [(URL, URL)] = []
+        var openedBrowsers: [(URL, BrowserProfile)] = []
+
+        MailtoLauncher.open(mailto, in: .copyAddress,
+                            browserOpener: { _, _, _ in XCTFail("Should not open browser") },
+                            appOpener: { _, _, _ in XCTFail("Should not open mail app") },
+                            pasteboardWriter: { copiedText = $0 },
+                            completion: { _ in })
+        XCTAssertEqual(copiedText, "alice@example.com, bob@example.com")
+
+        for (dest, expectedApp) in [
+            (MailtoDestination.protonMail(appURL: proton), proton),
+            (MailtoDestination.appleMail(appURL: apple), apple),
+            (MailtoDestination.outlook(appURL: outlook), outlook)
+        ] {
+            MailtoLauncher.open(mailto, in: dest,
+                                browserOpener: { _, _, _ in XCTFail("Should not open browser") },
+                                appOpener: { link, app, done in openedApps.append((link, app)); done(.success(())) },
+                                pasteboardWriter: { _ in XCTFail("Should not copy") },
+                                completion: { _ in })
+            XCTAssertEqual(openedApps.last?.0, url)
+            XCTAssertEqual(openedApps.last?.1, expectedApp)
+        }
+
+        MailtoLauncher.open(mailto, in: .gmailInEdge,
+                            browserOpener: { link, profile, done in openedBrowsers.append((link, profile)); done(.success(())) },
+                            appOpener: { _, _, _ in XCTFail("Should not open native app") },
+                            pasteboardWriter: { _ in XCTFail("Should not copy") },
+                            completion: { _ in })
+        XCTAssertEqual(openedBrowsers.count, 1)
+        XCTAssertEqual(openedBrowsers[0].0, mailto.gmailComposeURL())
+        XCTAssertEqual(openedBrowsers[0].1.id, "edge:Default")
+    }
+
+    @MainActor func testMailtoNeverFallsThroughToBrowserRulesOrBrowserChooser() throws {
+        let suite = "test.browserchooser.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = RoutingRuleStore(defaults: defaults)
+        try store.save([RoutingRule(host: "joejuice", profileID: "chrome:Default", matchKind: .urlText)])
+
+        let joe = BrowserProfile(browser: .chrome, directory: "Default", name: "JOE")
+        var browserOpens = 0
+        var browserFallbacks = 0
+        var mailtoObserved: [(MailtoLink, [MailtoDestination])] = []
+        let availability = MailtoAvailability(
+            protonMailURL: URL(fileURLWithPath: "/Applications/Proton Mail.app"),
+            appleMailURL: URL(fileURLWithPath: "/System/Applications/Mail.app"),
+            edgeAvailable: true,
+            outlookURL: URL(fileURLWithPath: "/Applications/Microsoft Outlook.app")
+        )
+
+        let app = AppDelegate(
+            ruleStore: store,
+            profileProvider: { ([joe], []) },
+            browserOpener: { _, _, _ in browserOpens += 1 },
+            fallbackObserver: { _, _ in browserFallbacks += 1 },
+            mailtoAvailabilityProvider: { availability },
+            mailtoObserver: { mailto, destinations in mailtoObserved.append((mailto, destinations)) }
+        )
+
+        let mailtoURL = URL(string: "mailto:person@joejuice.com?subject=Store%20Update")!
+        XCTAssertEqual(URLRouter.validatedIncomingURL(mailtoURL), mailtoURL)
+        XCTAssertEqual(URLRouter.validatedIncomingURL(from: ["BrowserChooser", mailtoURL.absoluteString]), mailtoURL)
+        app.application(NSApplication.shared, open: [mailtoURL])
+
+        XCTAssertEqual(browserOpens, 0)
+        XCTAssertEqual(browserFallbacks, 0)
+        XCTAssertEqual(mailtoObserved.count, 1)
+        XCTAssertEqual(mailtoObserved[0].0.to, ["person@joejuice.com"])
+        XCTAssertEqual(mailtoObserved[0].0.subject, "Store Update")
+        XCTAssertEqual(mailtoObserved[0].1.first, .copyAddress)
+        XCTAssertEqual(mailtoObserved[0].1.count, 5)
+    }
+
+    @MainActor func testMailtoChooserWindowDefaultsToCopyOnReturnAndShowsFooter() throws {
+        let mailto = try XCTUnwrap(MailtoLink.parse(URL(string: "mailto:alice@example.com,bob@example.com?subject=Quarterly%20Plan")!))
+        let apple = URL(fileURLWithPath: "/System/Applications/Mail.app")
+        let destinations: [MailtoDestination] = [.copyAddress, .appleMail(appURL: apple), .gmailInEdge]
+        var chosen: [MailtoDestination] = []
+
+        let chooser = ChooserWindowController(mailto: mailto, destinations: destinations, choose: { _, dest in
+            chosen.append(dest)
+        }, closed: { _ in })
+
+        let window = try XCTUnwrap(chooser.window)
+        window.contentView?.layoutSubtreeIfNeeded()
+        let viewController = try XCTUnwrap(window.contentViewController as? ChooserView)
+
+        let allLabels = allSubviews(of: try XCTUnwrap(window.contentView)).compactMap { $0 as? NSTextField }
+        let primary = try XCTUnwrap(allLabels.first { $0.identifier?.rawValue == "footer-primary" })
+        let detail = try XCTUnwrap(allLabels.first { $0.identifier?.rawValue == "footer-detail" })
+        XCTAssertEqual(primary.stringValue, "alice@example.com, bob@example.com")
+        XCTAssertEqual(detail.stringValue, "Quarterly Plan")
+
+        // Return triggers default row 0 (Copy address)
+        XCTAssertTrue(viewController.handleKeyDown(keyCode: 36, characters: "\r"))
+        XCTAssertEqual(chosen, [.copyAddress])
+
+        // Digit 2 triggers Apple Mail
+        XCTAssertTrue(viewController.handleKeyDown(keyCode: 19, characters: "2"))
+        XCTAssertEqual(chosen, [.copyAddress, .appleMail(appURL: apple)])
+
+        // Digit 3 triggers Gmail in Edge
+        XCTAssertTrue(viewController.handleKeyDown(keyCode: 20, characters: "3"))
+        XCTAssertEqual(chosen, [.copyAddress, .appleMail(appURL: apple), .gmailInEdge])
+    }
+
+    func testInfoPlistRegistersMailtoScheme() throws {
+        let plistURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("App/Info.plist")
+        let data = try Data(contentsOf: plistURL)
+        let plist = try XCTUnwrap(PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
+        let urlTypes = try XCTUnwrap(plist["CFBundleURLTypes"] as? [[String: Any]])
+        let schemes = Set(urlTypes.flatMap { $0["CFBundleURLSchemes"] as? [String] ?? [] })
+        XCTAssertTrue(schemes.contains("http"))
+        XCTAssertTrue(schemes.contains("https"))
+        XCTAssertTrue(schemes.contains("mailto"))
+    }
+
+    @MainActor private func allSubviews(of view: NSView) -> [NSView] {
+        [view] + view.subviews.flatMap { allSubviews(of: $0) }
+    }
 }

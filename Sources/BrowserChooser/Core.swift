@@ -117,14 +117,18 @@ enum DestinationPresentation {
         return url.path.range(of: #"(?:^|[^0-9a-fA-F])(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})(?:$|/)"#, options: .regularExpression) != nil
     }
 
-    static func destinations(for url: URL, profiles: [BrowserProfile], notionInstalled: Bool) -> [ChooserDestination] {
+    static func destinations(for url: URL, profiles: [BrowserProfile], notionInstalled: Bool, suggestedProfileID: String? = nil) -> [ChooserDestination] {
         let ordered = ProfilePresentation.ordered(profiles)
-        guard let target = SafeLinkRouting.destination(for: url), isNotionPage(target.url) else {
-            return ordered.map(ChooserDestination.browser)
+        if let target = SafeLinkRouting.destination(for: url), isNotionPage(target.url) {
+            let joe = ordered.first { $0.id == "chrome:Default" }
+            let browsers = (joe.map { [$0] } ?? []) + ordered.filter { $0.id != "chrome:Default" }
+            return (notionInstalled && !target.isSafeLink ? [.notion] : []) + browsers.map(ChooserDestination.browser)
         }
-        let joe = ordered.first { $0.id == "chrome:Default" }
-        let browsers = (joe.map { [$0] } ?? []) + ordered.filter { $0.id != "chrome:Default" }
-        return (notionInstalled && !target.isSafeLink ? [.notion] : []) + browsers.map(ChooserDestination.browser)
+        if let suggestedProfileID, let suggested = ordered.first(where: { $0.id == suggestedProfileID }) {
+            let prioritized = [suggested] + ordered.filter { $0.id != suggestedProfileID }
+            return prioritized.map(ChooserDestination.browser)
+        }
+        return ordered.map(ChooserDestination.browser)
     }
 }
 
@@ -142,6 +146,7 @@ enum URLRouter {
 
     static func validatedIncomingURL(_ url: URL) -> URL? {
         if url.isFileURL { return validatedLocalHTMLURL(url) }
+        if MailtoLink.parse(url) != nil { return url }
         return validatedWebURL(from: ["BrowserChooser", url.absoluteString])
     }
 

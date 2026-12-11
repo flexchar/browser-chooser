@@ -28,6 +28,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let notionOpener: OpenNotion
     private let notionAvailable: @MainActor () -> Bool
     private let fallbackObserver: (@MainActor (URL, [String]) -> Void)?
+    private let mailtoAvailabilityProvider: @MainActor () -> MailtoAvailability
+    private let mailtoAppOpener: MailtoLauncher.OpenWithApp
+    private let pasteboardWriter: MailtoLauncher.WritePasteboard
+    private let mailtoObserver: (@MainActor (MailtoLink, [MailtoDestination]) -> Void)?
+    private let copyFeedbackDelay: TimeInterval
     private var automaticURL: URL?
     private var deferredFailure: (url: URL, profiles: [BrowserProfile], issues: [String])?
     private var deferredManualError: Error?
@@ -38,13 +43,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
          browserOpener: @escaping OpenBrowser = BrowserLauncher.open,
          notionOpener: @escaping OpenNotion = NotionLauncher.open,
          notionAvailable: @escaping @MainActor () -> Bool = NotionLauncher.isAvailable,
-         fallbackObserver: (@MainActor (URL, [String]) -> Void)? = nil) {
+         fallbackObserver: (@MainActor (URL, [String]) -> Void)? = nil,
+         mailtoAvailabilityProvider: @escaping @MainActor () -> MailtoAvailability = { MailtoAvailability.detect() },
+         mailtoAppOpener: @escaping MailtoLauncher.OpenWithApp = MailtoLauncher.openWithApp,
+         pasteboardWriter: @escaping MailtoLauncher.WritePasteboard = MailtoLauncher.writePasteboard,
+         mailtoObserver: (@MainActor (MailtoLink, [MailtoDestination]) -> Void)? = nil,
+         copyFeedbackDelay: TimeInterval = 0.25) {
         self.ruleStore = ruleStore
         self.profileProvider = profileProvider
         self.browserOpener = browserOpener
         self.notionOpener = notionOpener
         self.notionAvailable = notionAvailable
         self.fallbackObserver = fallbackObserver
+        self.mailtoAvailabilityProvider = mailtoAvailabilityProvider
+        self.mailtoAppOpener = mailtoAppOpener
+        self.pasteboardWriter = pasteboardWriter
+        self.mailtoObserver = mailtoObserver
+        self.copyFeedbackDelay = copyFeedbackDelay
         super.init()
     }
 
@@ -71,11 +86,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSApp.terminate(nil); return
         }
         if let index = args.firstIndex(of: "--explain-route"), args.count > index + 1 {
-            guard let url = URLRouter.validatedIncomingURL(from: ["BrowserChooser", args[index + 1]]) else { fputs("Invalid web URL or local HTML file\n", stderr); exit(2) }
-            let decision = routeDecision(for: url, profiles: availableProfiles().profiles)
+            guard let url = URLRouter.validatedIncomingURL(from: ["BrowserChooser", args[index + 1]]) else { fputs("Invalid web URL, mailto link, or local HTML file\n", stderr); exit(2) }
+            if MailtoLink.parse(url) != nil {
+                print("mailto → mailto chooser")
+                NSApp.terminate(nil); return
+            }
+            let profiles = availableProfiles().profiles
+            let decision = routeDecision(for: url, profiles: profiles)
             let destination = SafeLinkRouting.destination(for: url)
             let label = destination.map { URLRouter.hostLabel(for: $0.url) + ($0.isSafeLink ? " (via Safe Link)" : "") } ?? URLRouter.hostLabel(for: url)
-            print(decision.profile.map { "\(label) → \($0.id)" } ?? "\(label) → chooser\(decision.issue.map { " (\($0))" } ?? "")")
+            if let profile = decision.profile {
+                print("\(label) → \(profile.id)")
+            } else if let issue = decision.issue {
+                print("\(label) → chooser (\(issue))")
+            } else if !decision.matchedRule, let hint = ProfileHints.suggestedProfileID(for: url, profiles: profiles) {
+                print("\(label) → chooser (suggested: \(hint))")
+            } else {
+                print("\(label) → chooser")
+            }
             NSApp.terminate(nil); return
         }
         if let url = URLRouter.validatedIncomingURL(from: CommandLine.arguments) {
@@ -141,6 +169,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func presentNextIfNeeded() {
         guard chooserController == nil, automaticURL == nil, settingsController == nil, let url = pendingURLs.dequeue() else { return }
+        if let mailto = MailtoLink.parse(url) {
+            presentMailtoChooser(mailto)
+            return
+        }
         let available = availableProfiles()
         let decision = routeDecision(for: url, profiles: available.profiles)
         if let profile = decision.profile {
@@ -156,20 +188,86 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 case .failure(let error):
                     let issues = available.issues + [error.localizedDescription]
                     if self.settingsController != nil { self.deferredFailure = (url, available.profiles, issues) }
-                    else { self.presentChooser(url, profiles: available.profiles, issues: issues) }
+                    else { self.presentChooser(url, profiles: available.profiles, issues: issues, suggestedProfileID: nil) }
                 }
             }
             return
         }
-        presentChooser(url, profiles: available.profiles, issues: available.issues + (decision.issue.map { [$0] } ?? []))
+        let suggestedProfileID = decision.matchedRule ? nil : ProfileHints.suggestedProfileID(for: url, profiles: available.profiles)
+        presentChooser(url, profiles: available.profiles, issues: available.issues + (decision.issue.map { [$0] } ?? []), suggestedProfileID: suggestedProfileID)
     }
 
-    private func presentChooser(_ url: URL, profiles: [BrowserProfile], issues: [String]) {
+    private func presentMailtoChooser(_ mailto: MailtoLink) {
+        let destinations = MailtoPresentation.destinations(for: mailto, availability: mailtoAvailabilityProvider())
+        if let mailtoObserver { mailtoObserver(mailto, destinations); return }
+        guard !destinations.isEmpty else { showNoMailAppError(); return }
+        let controller = ChooserWindowController(
+            mailto: mailto,
+            destinations: destinations,
+            choose: { [weak self] controller, destination in self?.launchMailto(mailto, in: destination, from: controller) },
+            closed: { [weak self] controller in self?.chooserDidClose(controller) }
+        )
+        chooserController = controller
+        controller.showWindow(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func launchMailto(_ mailto: MailtoLink, in destination: MailtoDestination, from controller: ChooserWindowController) {
+        guard chooserController === controller, controller.beginLaunch() else { return }
+        guard launchGate.begin(controller.requestID) else {
+            controller.finishLaunch()
+            return
+        }
+        let requestID = controller.requestID
+        if case .copyAddress = destination {
+            MailtoLauncher.open(mailto, in: destination, browserOpener: browserOpener,
+                                appOpener: mailtoAppOpener, pasteboardWriter: pasteboardWriter) { [weak self, weak controller] _ in
+                guard let self, let controller, self.chooserController === controller, self.launchGate.isActive(requestID) else { return }
+                if self.copyFeedbackDelay > 0 {
+                    controller.showCopiedFeedback(at: 0)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + self.copyFeedbackDelay) { [weak self, weak controller] in
+                        guard let self, let controller, self.chooserController === controller else { return }
+                        controller.close()
+                    }
+                } else {
+                    controller.close()
+                }
+            }
+            return
+        }
+
+        controller.window?.orderOut(nil)
+        MailtoLauncher.open(mailto, in: destination, browserOpener: browserOpener,
+                            appOpener: mailtoAppOpener, pasteboardWriter: pasteboardWriter) { [weak self] result in
+            guard let self,
+                  self.chooserController === controller,
+                  self.launchGate.isActive(requestID) else { return }
+            switch result {
+            case .success:
+                self.focusHandedToBrowser = true
+                controller.close()
+            case .failure(let error):
+                _ = self.launchGate.finish(requestID)
+                controller.finishLaunch()
+                controller.showWindow(nil)
+                self.showLaunchError(error, for: controller)
+            }
+        }
+    }
+
+    private func presentChooser(_ url: URL, profiles: [BrowserProfile], issues: [String], suggestedProfileID: String? = nil) {
         if let fallbackObserver { fallbackObserver(url, issues); return }
-        let destinations = DestinationPresentation.destinations(for: url, profiles: profiles, notionInstalled: notionAvailable())
+        let destinations = DestinationPresentation.destinations(for: url, profiles: profiles, notionInstalled: notionAvailable(), suggestedProfileID: suggestedProfileID)
         guard !destinations.isEmpty else { showNoBrowserError(); return }
+        let effectiveSuggestion: String? = {
+            guard let suggestedProfileID,
+                  case .browser(let first) = destinations.first,
+                  first.id == suggestedProfileID else { return nil }
+            return suggestedProfileID
+        }()
         let controller = ChooserWindowController(
             url: url, destinations: destinations, issues: issues,
+            suggestedProfileID: effectiveSuggestion,
             settings: { [weak self] in self?.showSettings() },
             choose: { [weak self] controller, destination in self?.launch(url, in: destination, from: controller) },
             closed: { [weak self] controller in self?.chooserDidClose(controller) }
@@ -229,6 +327,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if pendingURLs.isEmpty { hideIfIdle() } else { presentNextIfNeeded() }
     }
 
+    private func showNoMailAppError() {
+        let alert = NSAlert()
+        alert.messageText = "No supported email action is available"
+        alert.informativeText = "No email address or supported mail app was found for this link."
+        alert.addButton(withTitle: "Close")
+        alert.runModal()
+        if pendingURLs.isEmpty { hideIfIdle() } else { presentNextIfNeeded() }
+    }
+
     private func availableProfiles() -> (profiles: [BrowserProfile], issues: [String]) {
         if let profileProvider { return profileProvider() }
         let discovery = ProfileDiscovery()
@@ -245,19 +352,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return (ProfilePresentation.ordered(profiles), issues)
     }
 
-    private func routeDecision(for url: URL, profiles: [BrowserProfile]) -> (profile: BrowserProfile?, issue: String?) {
-        if url.isFileURL { return (nil, nil) }
+    private func routeDecision(for url: URL, profiles: [BrowserProfile]) -> (profile: BrowserProfile?, issue: String?, matchedRule: Bool) {
+        if url.isFileURL || MailtoLink.parse(url) != nil { return (nil, nil, false) }
         // Notion page links need an account choice. A saved browser route would hide that choice.
         if let destination = SafeLinkRouting.destination(for: url), DestinationPresentation.isNotionPage(destination.url) {
             let hasSavedRoute = RuleRouting.matchingRule(for: destination.url, in: ruleStore.load()) != nil
-            return (nil, hasSavedRoute ? "Choose Notion or a browser for this page. Its saved route is paused." : nil)
+            return (nil, hasSavedRoute ? "Choose Notion or a browser for this page. Its saved route is paused." : nil, hasSavedRoute)
         }
         guard let destination = SafeLinkRouting.destination(for: url),
-              let rule = RuleRouting.matchingRule(for: destination.url, in: ruleStore.load()) else { return (nil, nil) }
+              let rule = RuleRouting.matchingRule(for: destination.url, in: ruleStore.load()) else { return (nil, nil, false) }
         guard let profile = RuleRouting.availableProfile(for: rule, profiles: profiles) else {
-            return (nil, "Saved route unavailable for \(rule.host). Choose a browser or update Settings.")
+            return (nil, "Saved route unavailable for \(rule.host). Choose a browser or update Settings.", true)
         }
-        return (profile, nil)
+        return (profile, nil, true)
     }
 
     @objc private func showSettings() {
@@ -284,7 +391,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // Stay resident when idle: a cold launch per link costs ~0.5 s. Hiding hands focus back to the previous app.
     private func hideIfIdle() {
         if focusHandedToBrowser { focusHandedToBrowser = false; return }  // The browser takes focus; hiding would hand it elsewhere.
-        if fallbackObserver == nil && chooserController == nil && entryController == nil && settingsController == nil && automaticURL == nil && pendingURLs.isEmpty { NSApp.hide(nil) }
+        if fallbackObserver == nil && mailtoObserver == nil && chooserController == nil && entryController == nil && settingsController == nil && automaticURL == nil && pendingURLs.isEmpty { NSApp.hide(nil) }
     }
 
     private func installMenu() {
