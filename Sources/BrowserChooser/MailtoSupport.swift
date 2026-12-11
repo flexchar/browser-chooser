@@ -142,7 +142,8 @@ enum MailtoConfiguration {
     static let protonMailPath = "/Applications/Proton Mail.app"
     static let appleMailBundleID = "com.apple.mail"
     static let outlookPath = "/Applications/Microsoft Outlook.app"
-    static let gmailAuthUser = "sender@example.com"
+    // Local only, so the public repo carries no account: defaults write dk.lvc.browserchooser gmailAuthUser you@example.com
+    static var gmailAuthUser: String { UserDefaults.standard.string(forKey: "gmailAuthUser") ?? "0" }
     static let gmailEdgeProfile = BrowserProfile(browser: .edge, directory: "Default", name: "Personal")
 }
 
