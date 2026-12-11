@@ -1,3 +1,4 @@
+import CoreServices
 import XCTest
 @testable import BrowserChooser
 
@@ -458,7 +459,8 @@ final class BrowserChooserTests: XCTestCase {
         XCTAssertEqual(window.styleMask, .borderless)
         XCTAssertTrue(window.canBecomeKey)
         XCTAssertEqual(window.title, "Choose a browser")
-        XCTAssertEqual(window.contentLayoutRect.size, NSSize(width: 296, height: 265))
+        XCTAssertEqual(window.contentLayoutRect.width, ChooserView.width)
+        XCTAssertGreaterThan(window.contentLayoutRect.height, 265)
         for button in buttons {
             let frame = button.convert(button.bounds, to: scroll.documentView)
             XCTAssertTrue(scroll.documentVisibleRect.contains(frame), "\(button.title) is outside the visible chooser")
@@ -499,7 +501,8 @@ final class BrowserChooserTests: XCTestCase {
         XCTAssertLessThan(numbers[0].frame.minX, browsers[0].frame.minX)
         XCTAssertLessThan(browsers[0].frame.minX, names[0].frame.minX)
         XCTAssertGreaterThanOrEqual(names[1].frame.width, names[1].intrinsicContentSize.width)
-        XCTAssertEqual(window.contentLayoutRect.size, NSSize(width: 296, height: 137))
+        XCTAssertEqual(window.contentLayoutRect.width, ChooserView.width)
+        XCTAssertGreaterThan(window.contentLayoutRect.height, 137)
     }
 
     @MainActor func testLongChooserStartsAtFirstProfiles() throws {
@@ -511,7 +514,8 @@ final class BrowserChooserTests: XCTestCase {
         scroll.documentView?.layoutSubtreeIfNeeded()
         let rows = try XCTUnwrap((scroll.documentView as? NSStackView)?.arrangedSubviews)
         XCTAssertEqual(rows.count, 10)
-        XCTAssertEqual(window.contentLayoutRect.height, 265)
+        XCTAssertEqual(window.contentLayoutRect.width, ChooserView.width)
+        XCTAssertGreaterThan(window.contentLayoutRect.height, 265)
         let first = rows[0].convert(rows[0].bounds, to: scroll.documentView)
         let seventh = rows[6].convert(rows[6].bounds, to: scroll.documentView)
         let last = rows[9].convert(rows[9].bounds, to: scroll.documentView)
@@ -637,7 +641,7 @@ final class BrowserChooserTests: XCTestCase {
         XCTAssertTrue(fallbacks[0].1.contains { $0.contains("saved route is paused") })
     }
 
-    // MARK: - Feature 1: URL Formatting & Footer
+    // MARK: - Feature 1: URL Formatting & Big Header
 
     func testURLDisplayFormatterSplitsRegistrableDomainAndPublicSuffixes() {
         XCTAssertEqual(
@@ -662,60 +666,142 @@ final class BrowserChooserTests: XCTestCase {
         )
     }
 
-    func testURLDisplayFormatterShowsPathQueryAndSafeLinkWrappedLabel() {
-        let hostOnly = URLDisplayFormatter.footer(for: URL(string: "https://example.com/")!)
+    func testURLDisplayFormatterShowsPathQueryAndSafeLinkWrappedFlag() {
+        let hostOnly = URLDisplayFormatter.header(for: URL(string: "https://example.com/")!)
         XCTAssertEqual(hostOnly.primary, .host(HostDisplayParts(prefix: "", registrableDomain: "example.com", suffix: "")))
         XCTAssertNil(hostOnly.detail)
         XCTAssertFalse(hostOnly.hasDetailLine)
         XCTAssertFalse(hostOnly.isWrapped)
 
-        let withPath = URLDisplayFormatter.footer(for: URL(string: "https://docs.example.com/guide/start?tab=mac&q=hello%20world#top")!)
+        let withPath = URLDisplayFormatter.header(for: URL(string: "https://docs.example.com/guide/start?tab=mac&q=hello%20world#top")!)
         XCTAssertEqual(withPath.primary, .host(HostDisplayParts(prefix: "docs.", registrableDomain: "example.com", suffix: "")))
         XCTAssertEqual(withPath.detail, "/guide/start?tab=mac&q=hello world#top")
         XCTAssertTrue(withPath.hasDetailLine)
         XCTAssertTrue(withPath.tooltip.contains("https://docs.example.com/guide/start?tab=mac&q=hello%20world#top"))
 
-        let wrappedWithPath = URLDisplayFormatter.footer(for: safeLink("https://docs.example.com/guide?id=1"))
+        let wrappedWithPath = URLDisplayFormatter.header(for: safeLink("https://docs.example.com/guide?id=1"))
         XCTAssertEqual(wrappedWithPath.primary, .host(HostDisplayParts(prefix: "docs.", registrableDomain: "example.com", suffix: "")))
         XCTAssertTrue(wrappedWithPath.isWrapped)
-        XCTAssertEqual(wrappedWithPath.detail, "wrapped · /guide?id=1")
+        XCTAssertEqual(wrappedWithPath.detail, "/guide?id=1")
         XCTAssertTrue(wrappedWithPath.tooltip.contains("https://docs.example.com/guide?id=1"))
         XCTAssertTrue(wrappedWithPath.tooltip.contains("safelinks.protection.outlook.com"))
 
-        let wrappedHostOnly = URLDisplayFormatter.footer(for: safeLink("https://example.com/"))
+        let wrappedHostOnly = URLDisplayFormatter.header(for: safeLink("https://example.com/"))
         XCTAssertEqual(wrappedHostOnly.primary, .host(HostDisplayParts(prefix: "", registrableDomain: "example.com", suffix: "")))
         XCTAssertTrue(wrappedHostOnly.isWrapped)
-        XCTAssertEqual(wrappedHostOnly.detail, "wrapped (Safe Link)")
+        XCTAssertNil(wrappedHostOnly.detail)
     }
 
-    @MainActor func testChooserWindowFooterExpandsForPathAndHighlightsRegistrableDomain() throws {
+    func testURLDisplayFormatterFormatsMailtoSingleAndMultiRecipientTruncation() throws {
+        let empty = try XCTUnwrap(MailtoLink.parse(URL(string: "mailto:?subject=Hi")!))
+        let emptyHeader = URLDisplayFormatter.header(for: empty)
+        XCTAssertEqual(emptyHeader.primary, .plain("(no recipient)"))
+        XCTAssertEqual(emptyHeader.detail, "Hi")
+
+        let single = try XCTUnwrap(MailtoLink.parse(URL(string: "mailto:test@example.com")!))
+        let singleHeader = URLDisplayFormatter.header(for: single)
+        XCTAssertEqual(singleHeader.primary, .recipients(displayed: "test@example.com", overflowCount: 0))
+        XCTAssertEqual(singleHeader.primary.text, "test@example.com")
+        XCTAssertNil(singleHeader.detail)
+
+        let twoShort = try XCTUnwrap(MailtoLink.parse(URL(string: "mailto:a@b.co,c@d.co?subject=Quick")!))
+        let twoShortHeader = URLDisplayFormatter.header(for: twoShort)
+        XCTAssertEqual(twoShortHeader.primary, .recipients(displayed: "a@b.co, c@d.co", overflowCount: 0))
+        XCTAssertEqual(twoShortHeader.primary.text, "a@b.co, c@d.co")
+        XCTAssertEqual(twoShortHeader.detail, "Quick")
+
+        let threeShort = try XCTUnwrap(MailtoLink.parse(URL(string: "mailto:a@b.co,c@d.co,e@f.co")!))
+        let threeShortHeader = URLDisplayFormatter.header(for: threeShort)
+        XCTAssertEqual(threeShortHeader.primary, .recipients(displayed: "a@b.co, c@d.co", overflowCount: 1))
+        XCTAssertEqual(threeShortHeader.primary.text, "a@b.co, c@d.co +1")
+        XCTAssertTrue(threeShortHeader.tooltip.contains("e@f.co"))
+
+        let twoNormal = try XCTUnwrap(MailtoLink.parse(URL(string: "mailto:test@example.com,second@example.com?subject=Hello")!))
+        let twoNormalHeader = URLDisplayFormatter.header(for: twoNormal)
+        XCTAssertEqual(twoNormalHeader.primary, .recipients(displayed: "test@example.com", overflowCount: 1))
+        XCTAssertEqual(twoNormalHeader.primary.text, "test@example.com +1")
+        XCTAssertEqual(twoNormalHeader.detail, "Hello")
+        XCTAssertTrue(twoNormalHeader.tooltip.contains("test@example.com, second@example.com"))
+
+        let threeNormal = try XCTUnwrap(MailtoLink.parse(URL(string: "mailto:alice@example.com,bob@example.com,carol@example.com")!))
+        let threeNormalHeader = URLDisplayFormatter.header(for: threeNormal)
+        XCTAssertEqual(threeNormalHeader.primary, .recipients(displayed: "alice@example.com", overflowCount: 2))
+        XCTAssertEqual(threeNormalHeader.primary.text, "alice@example.com +2")
+    }
+
+    @MainActor func testChooserWindowTopHeaderHighlightsRegistrableDomainAndShowsSafeLinkTagAndSourceApp() throws {
         let profiles = [
             BrowserProfile(browser: .edge, directory: "Default", name: "Personal"),
             BrowserProfile(browser: .chrome, directory: "Default", name: "Work"),
             BrowserProfile(browser: .safari, directory: nil, name: "Safari")
         ]
-        let url = URL(string: "https://sub.example.com/docs/getting-started?page=2")!
-        let chooser = ChooserWindowController(url: url, destinations: profiles.map(ChooserDestination.browser), issues: [], choose: { _, _ in }, closed: { _ in })
+        let wrappedURL = safeLink("https://admin.shopify.com/store/demo/orders?x=1")
+        let safariURL = AppAssetCache.shared.appURL(forBundleIdentifier: BrowserKind.safari.bundleIdentifier)
+        let source = SourceApp(name: "Outlook", bundleIdentifier: BrowserKind.safari.bundleIdentifier, bundleURL: safariURL)
+        let chooser = ChooserWindowController(
+            url: wrappedURL,
+            destinations: profiles.map(ChooserDestination.browser),
+            issues: ["Saved route unavailable for shopify.com."],
+            sourceApp: source,
+            choose: { _, _ in },
+            closed: { _ in }
+        )
         let window = try XCTUnwrap(chooser.window)
-        window.contentView?.layoutSubtreeIfNeeded()
-        XCTAssertEqual(window.contentLayoutRect.size, NSSize(width: 296, height: 152))
+        let contentView = try XCTUnwrap(window.contentView)
+        contentView.layoutSubtreeIfNeeded()
 
-        let allLabels = allSubviews(of: try XCTUnwrap(window.contentView)).compactMap { $0 as? NSTextField }
-        let primary = try XCTUnwrap(allLabels.first { $0.identifier?.rawValue == "footer-primary" })
-        let detail = try XCTUnwrap(allLabels.first { $0.identifier?.rawValue == "footer-detail" })
-        XCTAssertEqual(primary.stringValue, "sub.example.com")
-        XCTAssertEqual(detail.stringValue, "/docs/getting-started?page=2")
-        XCTAssertEqual(detail.lineBreakMode, .byTruncatingMiddle)
-        XCTAssertEqual(primary.toolTip, url.absoluteString)
-        XCTAssertEqual(detail.toolTip, url.absoluteString)
+        XCTAssertEqual(window.contentLayoutRect.width, ChooserView.width)
+        let allViews = allSubviews(of: contentView)
+        let headerView = try XCTUnwrap(allViews.first { $0.identifier?.rawValue == "chooser-header" })
+        let scrollView = try XCTUnwrap(contentView.subviews.compactMap { $0 as? NSScrollView }.first)
+        // Header sits ABOVE the rows (higher minY in standard AppKit bottom-up coordinates)
+        XCTAssertGreaterThan(headerView.frame.minY, scrollView.frame.minY)
+        XCTAssertGreaterThanOrEqual(headerView.frame.minY, scrollView.frame.maxY)
+
+        // Old footer is completely gone
+        let allLabels = allViews.compactMap { $0 as? NSTextField }
+        XCTAssertNil(allLabels.first { $0.identifier?.rawValue == "footer-primary" })
+        XCTAssertNil(allLabels.first { $0.identifier?.rawValue == "footer-detail" })
+
+        let sourceLabel = try XCTUnwrap(allLabels.first { $0.identifier?.rawValue == "header-source-app" })
+        let sourceRow = try XCTUnwrap(allViews.first { $0.identifier?.rawValue == "header-source-row" })
+        XCTAssertFalse(sourceRow.isHidden)
+        XCTAssertEqual(sourceLabel.stringValue, "from Outlook")
+
+        let primary = try XCTUnwrap(allLabels.first { $0.identifier?.rawValue == "header-primary" })
+        let detail = try XCTUnwrap(allLabels.first { $0.identifier?.rawValue == "header-detail" })
+        let safeLinkPill = try XCTUnwrap(allViews.first { $0.identifier?.rawValue == "header-safe-link-pill" })
+        let safeLinkTag = try XCTUnwrap(allLabels.first { $0.identifier?.rawValue == "header-safe-link-tag" })
+        let warningBanner = try XCTUnwrap(allViews.first { $0.identifier?.rawValue == "header-warning-banner" })
+        let warningLabel = try XCTUnwrap(allLabels.first { $0.identifier?.rawValue == "header-warning" })
+
+        XCTAssertEqual(primary.stringValue, "admin.shopify.com")
+        XCTAssertEqual(detail.stringValue, "/store/demo/orders?x=1")
+        XCTAssertFalse(detail.isHidden)
+        XCTAssertEqual(detail.maximumNumberOfLines, 2)
+        XCTAssertFalse(safeLinkPill.isHidden)
+        XCTAssertEqual(safeLinkTag.stringValue, "wrapped by Safe Links")
+        XCTAssertFalse(warningBanner.isHidden)
+        XCTAssertTrue(warningLabel.stringValue.contains("Saved route unavailable"))
+        XCTAssertTrue(primary.toolTip?.contains("https://admin.shopify.com/store/demo/orders?x=1") == true)
+        XCTAssertTrue(primary.toolTip?.contains("safelinks.protection.outlook.com") == true)
 
         let attr = primary.attributedStringValue
-        let prefixFont = attr.attribute(.font, at: 0, effectiveRange: nil) as? NSFont
-        let domainFont = attr.attribute(.font, at: 4, effectiveRange: nil) as? NSFont
-        XCTAssertNotNil(prefixFont)
-        XCTAssertNotNil(domainFont)
-        XCTAssertTrue(NSFontManager.shared.traits(of: domainFont!).contains(.boldFontMask))
-        XCTAssertFalse(NSFontManager.shared.traits(of: prefixFont!).contains(.boldFontMask))
+        let prefixFont = try XCTUnwrap(attr.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)
+        let domainFont = try XCTUnwrap(attr.attribute(.font, at: 6, effectiveRange: nil) as? NSFont)
+        XCTAssertGreaterThanOrEqual(domainFont.pointSize, 20)
+        XCTAssertEqual(prefixFont.pointSize, domainFont.pointSize)
+        XCTAssertTrue(NSFontManager.shared.traits(of: domainFont).contains(.boldFontMask))
+        XCTAssertFalse(NSFontManager.shared.traits(of: prefixFont).contains(.boldFontMask))
+    }
+
+    @MainActor func testLongDetailPathMiddleTruncatesWithinTwoLines() {
+        let veryLongPath = "/store/demo/orders/" + String(repeating: "segment-1234567890/", count: 16) + "?tail=keep-visible"
+        let truncated = ChooserView.middleTruncatedForTwoLines(veryLongPath, font: ChooserView.detailFont, width: 348)
+        XCTAssertNotEqual(truncated, veryLongPath)
+        XCTAssertTrue(truncated.contains("…"))
+        XCTAssertTrue(truncated.hasPrefix("/store/demo/"))
+        XCTAssertTrue(truncated.hasSuffix("?tail=keep-visible"))
     }
 
     // MARK: - Feature 2: Keyword Profile Hints
@@ -1005,7 +1091,7 @@ final class BrowserChooserTests: XCTestCase {
         XCTAssertEqual(mailtoObserved[0].1.count, 5)
     }
 
-    @MainActor func testMailtoChooserWindowDefaultsToCopyOnReturnAndShowsFooter() throws {
+    @MainActor func testMailtoChooserWindowDefaultsToCopyOnReturnAndShowsHeader() throws {
         let mailto = try XCTUnwrap(MailtoLink.parse(URL(string: "mailto:alice@example.com,bob@example.com?subject=Quarterly%20Plan")!))
         let apple = URL(fileURLWithPath: "/System/Applications/Mail.app")
         let destinations: [MailtoDestination] = [.copyAddress, .appleMail(appURL: apple), .gmailInEdge]
@@ -1019,11 +1105,17 @@ final class BrowserChooserTests: XCTestCase {
         window.contentView?.layoutSubtreeIfNeeded()
         let viewController = try XCTUnwrap(window.contentViewController as? ChooserView)
 
-        let allLabels = allSubviews(of: try XCTUnwrap(window.contentView)).compactMap { $0 as? NSTextField }
-        let primary = try XCTUnwrap(allLabels.first { $0.identifier?.rawValue == "footer-primary" })
-        let detail = try XCTUnwrap(allLabels.first { $0.identifier?.rawValue == "footer-detail" })
-        XCTAssertEqual(primary.stringValue, "alice@example.com, bob@example.com")
+        let allViews = allSubviews(of: try XCTUnwrap(window.contentView))
+        let allLabels = allViews.compactMap { $0 as? NSTextField }
+        let primary = try XCTUnwrap(allLabels.first { $0.identifier?.rawValue == "header-primary" })
+        let detail = try XCTUnwrap(allLabels.first { $0.identifier?.rawValue == "header-detail" })
+        let sourceRow = try XCTUnwrap(allViews.first { $0.identifier?.rawValue == "header-source-row" })
+        let settingsButton = try XCTUnwrap(allViews.first { $0.identifier?.rawValue == "settings-button" })
+        XCTAssertEqual(primary.stringValue, "alice@example.com +1")
         XCTAssertEqual(detail.stringValue, "Quarterly Plan")
+        XCTAssertFalse(detail.isHidden)
+        XCTAssertTrue(sourceRow.isHidden)
+        XCTAssertTrue(settingsButton.isHidden)
 
         // Return triggers default row 0 (Copy address)
         XCTAssertTrue(viewController.handleKeyDown(keyCode: 36, characters: "\r"))
@@ -1053,17 +1145,202 @@ final class BrowserChooserTests: XCTestCase {
         XCTAssertTrue(schemes.contains("mailto"))
     }
 
+    func testLaunchAgentPlistEnablesKeepAliveAndInteractiveProcessType() throws {
+        let plistURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("scripts/local.browser-chooser.plist")
+        let data = try Data(contentsOf: plistURL)
+        let plist = try XCTUnwrap(PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
+        XCTAssertEqual(plist["KeepAlive"] as? Bool, true)
+        XCTAssertEqual(plist["ProcessType"] as? String, "Interactive")
+        XCTAssertEqual(plist["RunAtLoad"] as? Bool, true)
+        let args = try XCTUnwrap(plist["ProgramArguments"] as? [String])
+        XCTAssertEqual(args, ["/Applications/Browser Chooser.app/Contents/MacOS/BrowserChooser", "--background"])
+    }
+
+    // MARK: - Feature 4: Source App Detection
+
+    @MainActor func testSourceAppResolverHandlesSenderPIDAuditTokenFrontmostAndFiltering() throws {
+        func makeGetURLEvent() -> NSAppleEventDescriptor {
+            let event = NSAppleEventDescriptor.appleEvent(
+                withEventClass: AEEventClass(kInternetEventClass),
+                eventID: AEEventID(kAEGetURL),
+                targetDescriptor: nil,
+                returnID: AEReturnID(kAutoGenerateReturnID),
+                transactionID: AETransactionID(kAnyTransactionID)
+            )
+            event.setParam(NSAppleEventDescriptor(string: "https://example.com"), forKeyword: AEKeyword(keyDirectObject))
+            return event
+        }
+
+        func makeAuditTokenDescriptor(pid: pid_t) -> NSAppleEventDescriptor {
+            var token = audit_token_t()
+            token.val.5 = UInt32(bitPattern: pid)
+            let data = withUnsafeBytes(of: &token) { Data($0) }
+            return NSAppleEventDescriptor(descriptorType: DescType(typeAuditToken), data: data)!
+        }
+
+        func makeKernelPIDDescriptor(pid: pid_t) -> NSAppleEventDescriptor {
+            var value = pid
+            let data = withUnsafeBytes(of: &value) { Data($0) }
+            return NSAppleEventDescriptor(descriptorType: DescType(typeKernelProcessID), data: data)!
+        }
+
+        let outlookInfo = RunningAppInfo(
+            pid: 101,
+            name: "Microsoft Outlook",
+            bundleIdentifier: "com.microsoft.Outlook",
+            bundleURL: URL(fileURLWithPath: "/Applications/Microsoft Outlook.app")
+        )
+        let slackInfo = RunningAppInfo(
+            pid: 202,
+            name: "Slack",
+            bundleIdentifier: "com.tinyspeck.slackmacgap",
+            bundleURL: URL(fileURLWithPath: "/Applications/Slack.app")
+        )
+        let t3Info = RunningAppInfo(
+            pid: 303,
+            name: "T3 Code",
+            bundleIdentifier: "com.t3code.app",
+            bundleURL: URL(fileURLWithPath: "/Applications/T3 Code.app")
+        )
+        let selfInfo = RunningAppInfo(pid: 999, name: "Browser Chooser", bundleIdentifier: "dk.lvc.browserchooser")
+        let daemonInfo = RunningAppInfo(pid: 404, name: "lsd", bundleIdentifier: "com.apple.lsd", isProhibited: true)
+        let uiAgentInfo = RunningAppInfo(pid: 505, name: "CoreServicesUIAgent", bundleIdentifier: "com.apple.coreservices.uiagent")
+
+        let appsByPID: [pid_t: RunningAppInfo] = [
+            101: outlookInfo,
+            202: slackInfo,
+            303: t3Info,
+            999: selfInfo,
+            404: daemonInfo,
+            505: uiAgentInfo
+        ]
+
+        // 1. Direct keySenderPIDAttr wins over frontmost app
+        let resolverWithFrontmost = SourceAppResolver(
+            currentPID: 999,
+            currentBundleIdentifier: "dk.lvc.browserchooser",
+            appForPID: { appsByPID[$0] },
+            frontmostApp: { t3Info }
+        )
+        let pidAttrs: [AEKeyword: NSAppleEventDescriptor] = [
+            AEKeyword(keySenderPIDAttr): NSAppleEventDescriptor(int32: 101)
+        ]
+        XCTAssertEqual(resolverWithFrontmost.resolve { pidAttrs[$0] }?.name, "Microsoft Outlook")
+        XCTAssertEqual(resolverWithFrontmost.resolve { pidAttrs[$0] }?.displayLabel, "from Microsoft Outlook")
+
+        // 2. Falls back to keyOriginalAddressAttr audit token when keySenderPIDAttr is a prohibited daemon
+        let auditAttrs: [AEKeyword: NSAppleEventDescriptor] = [
+            AEKeyword(keySenderPIDAttr): NSAppleEventDescriptor(int32: 404),
+            AEKeyword(keyOriginalAddressAttr): makeAuditTokenDescriptor(pid: 202)
+        ]
+        XCTAssertEqual(resolverWithFrontmost.resolve { auditAttrs[$0] }?.name, "Slack")
+
+        // 3. Falls back to keyAddressAttr audit token and typeKernelProcessID on a real NSAppleEventDescriptor
+        let addrEvent = makeGetURLEvent()
+        addrEvent.setAttribute(makeAuditTokenDescriptor(pid: 202), forKeyword: AEKeyword(keyAddressAttr))
+        XCTAssertEqual(resolverWithFrontmost.resolve(from: addrEvent)?.name, "Slack")
+
+        let kpidEvent = makeGetURLEvent()
+        kpidEvent.setAttribute(makeKernelPIDDescriptor(pid: 101), forKeyword: AEKeyword(keyAddressAttr))
+        XCTAssertEqual(resolverWithFrontmost.resolve(from: kpidEvent)?.name, "Microsoft Outlook")
+
+        // 4. Falls back to frontmostApplication when event has no usable sender PID
+        let noSenderEvent = makeGetURLEvent()
+        XCTAssertEqual(resolverWithFrontmost.resolve(from: noSenderEvent)?.name, "T3 Code")
+
+        // 5. Ignores self PID, prohibited daemons, and CoreServicesUIAgent; returns nil when frontmost is self or nil
+        let selfOnlyResolver = SourceAppResolver(
+            currentPID: 999,
+            currentBundleIdentifier: "dk.lvc.browserchooser",
+            appForPID: { appsByPID[$0] },
+            frontmostApp: { selfInfo }
+        )
+        let ignoredAttrs: [AEKeyword: NSAppleEventDescriptor] = [
+            AEKeyword(keySenderPIDAttr): NSAppleEventDescriptor(int32: 505),
+            AEKeyword(keyAddressAttr): makeAuditTokenDescriptor(pid: 999)
+        ]
+        XCTAssertNil(selfOnlyResolver.resolve { ignoredAttrs[$0] })
+
+        let unknownResolver = SourceAppResolver(
+            currentPID: 999,
+            currentBundleIdentifier: "dk.lvc.browserchooser",
+            appForPID: { _ in nil },
+            frontmostApp: { nil }
+        )
+        XCTAssertNil(unknownResolver.resolve(from: makeGetURLEvent()))
+    }
+
+    @MainActor func testHandleGetURLEventPassesResolvedSourceAppToTimingWithoutLoggingURL() {
+        final class LineCollector: @unchecked Sendable {
+            private let lock = NSLock()
+            private var storage: [String] = []
+            func append(_ line: String) {
+                lock.lock(); storage.append(line); lock.unlock()
+            }
+            var lines: [String] {
+                lock.lock(); defer { lock.unlock() }; return storage
+            }
+        }
+
+        let collector = LineCollector()
+        let timer = PerfTimer(enabled: true, sink: { collector.append($0) })
+        let resolver = SourceAppResolver(
+            currentPID: 999,
+            currentBundleIdentifier: "dk.lvc.browserchooser",
+            appForPID: { pid in
+                pid == 321 ? RunningAppInfo(pid: 321, name: "Slack", bundleIdentifier: "com.tinyspeck.slackmacgap") : nil
+            },
+            frontmostApp: { nil }
+        )
+        let safari = BrowserProfile(browser: .safari, directory: nil, name: "Safari")
+        var observedURLs: [URL] = []
+        let app = AppDelegate(
+            profileProvider: { ([safari], []) },
+            fallbackObserver: { url, _ in observedURLs.append(url) },
+            sourceAppResolver: resolver,
+            timer: timer
+        )
+
+        var token = audit_token_t()
+        token.val.5 = UInt32(bitPattern: 321)
+        let tokenData = withUnsafeBytes(of: &token) { Data($0) }
+        let event = NSAppleEventDescriptor.appleEvent(
+            withEventClass: AEEventClass(kInternetEventClass),
+            eventID: AEEventID(kAEGetURL),
+            targetDescriptor: nil,
+            returnID: AEReturnID(kAutoGenerateReturnID),
+            transactionID: AETransactionID(kAnyTransactionID)
+        )
+        event.setParam(NSAppleEventDescriptor(string: "https://secret.example.com/private?token=xyz"), forKeyword: AEKeyword(keyDirectObject))
+        event.setAttribute(NSAppleEventDescriptor(descriptorType: DescType(typeAuditToken), data: tokenData)!, forKeyword: AEKeyword(keyAddressAttr))
+        let reply = NSAppleEventDescriptor.null()
+        app.handleGetURLEvent(event, withReplyEvent: reply)
+
+        XCTAssertEqual(observedURLs.map(\.absoluteString), ["https://secret.example.com/private?token=xyz"])
+        XCTAssertEqual(collector.lines.count, 1)
+        XCTAssertTrue(collector.lines[0].contains("source_app=\"Slack\""))
+        XCTAssertFalse(collector.lines[0].contains("secret.example.com"))
+        XCTAssertFalse(collector.lines[0].contains("token=xyz"))
+    }
+
     @MainActor func testReusedChooserPanelSwitchesCleanlyBetweenMailtoAndBrowserRequests() throws {
         let appleMailURL = AppAssetCache.shared.appURL(forBundleIdentifier: MailtoConfiguration.appleMailBundleID)
             ?? URL(fileURLWithPath: "/System/Applications/Mail.app")
+        let safariURL = AppAssetCache.shared.appURL(forBundleIdentifier: BrowserKind.safari.bundleIdentifier)
         let mailtoWithSubject = try XCTUnwrap(MailtoLink.parse(URL(string: "mailto:alice@example.com,bob@example.com?subject=Quarterly%20Plan")!))
         let mailtoDestinations: [MailtoDestination] = [.copyAddress, .appleMail(appURL: appleMailURL), .gmailInEdge]
+        let outlookSource = SourceApp(name: "Outlook", bundleIdentifier: BrowserKind.safari.bundleIdentifier, bundleURL: safariURL)
 
         var mailtoChosen: [MailtoDestination] = []
         var mailtoClosedCount = 0
         let controller = ChooserWindowController(
             mailto: mailtoWithSubject,
             destinations: mailtoDestinations,
+            sourceApp: outlookSource,
             choose: { _, dest in mailtoChosen.append(dest) },
             closed: { _ in mailtoClosedCount += 1 }
         )
@@ -1075,11 +1352,17 @@ final class BrowserChooserTests: XCTestCase {
         originalWindow.contentView?.layoutSubtreeIfNeeded()
         scroll.documentView?.layoutSubtreeIfNeeded()
         XCTAssertEqual(originalWindow.title, "Choose an email action")
-        XCTAssertEqual(originalWindow.contentLayoutRect.size, NSSize(width: 296, height: 152))
+        XCTAssertEqual(originalWindow.contentLayoutRect.width, ChooserView.width)
 
-        let mailtoLabels = allSubviews(of: try XCTUnwrap(originalWindow.contentView)).compactMap { $0 as? NSTextField }
-        XCTAssertEqual(mailtoLabels.first { $0.identifier?.rawValue == "footer-primary" }?.stringValue, "alice@example.com, bob@example.com")
-        XCTAssertEqual(mailtoLabels.first { $0.identifier?.rawValue == "footer-detail" }?.stringValue, "Quarterly Plan")
+        let mailtoViews = allSubviews(of: try XCTUnwrap(originalWindow.contentView))
+        let mailtoLabels = mailtoViews.compactMap { $0 as? NSTextField }
+        XCTAssertEqual(mailtoLabels.first { $0.identifier?.rawValue == "header-primary" }?.stringValue, "alice@example.com +1")
+        XCTAssertEqual(mailtoLabels.first { $0.identifier?.rawValue == "header-detail" }?.stringValue, "Quarterly Plan")
+        XCTAssertEqual(mailtoLabels.first { $0.identifier?.rawValue == "header-detail" }?.isHidden, false)
+        XCTAssertEqual(mailtoViews.first { $0.identifier?.rawValue == "header-source-row" }?.isHidden, false)
+        XCTAssertEqual(mailtoLabels.first { $0.identifier?.rawValue == "header-source-app" }?.stringValue, "from Outlook")
+        XCTAssertEqual(mailtoViews.first { $0.identifier?.rawValue == "header-safe-link-pill" }?.isHidden, true)
+        XCTAssertEqual(mailtoViews.first { $0.identifier?.rawValue == "settings-button" }?.isHidden, true)
 
         let mailtoRows = try XCTUnwrap((scroll.documentView as? NSStackView)?.arrangedSubviews.compactMap { $0 as? NSButton })
         XCTAssertEqual(mailtoRows.count, 3)
@@ -1098,21 +1381,23 @@ final class BrowserChooserTests: XCTestCase {
         XCTAssertEqual(mailtoClosedCount, 1)
         XCTAssertFalse(controller.shouldCloseOnResignKey)
 
-        // Reuse the exact same panel for a browser request with path + suggested pill
+        // Reuse the exact same panel for a wrapped browser request with path + suggested pill + warning + new source app
         let rave = BrowserProfile(browser: .chrome, directory: "Profile 8", name: "RAVE Yoga")
         let personal = BrowserProfile(browser: .edge, directory: "Default", name: "Personal")
         let joe = BrowserProfile(browser: .chrome, directory: "Default", name: "JOE")
         let safari = BrowserProfile(browser: .safari, directory: nil, name: "Safari")
-        let browserURL = URL(string: "https://docs.example.com/guide?tab=1")!
+        let browserURL = safeLink("https://docs.example.com/guide?tab=1")
         let browserDestinations: [ChooserDestination] = [.browser(rave), .browser(personal), .browser(joe), .browser(safari)]
+        let slackSource = SourceApp(name: "Slack", bundleIdentifier: nil, bundleURL: nil)
 
         var browserChosen: [ChooserDestination] = []
         var browserClosedCount = 0
         controller.configure(
             url: browserURL,
             destinations: browserDestinations,
-            issues: [],
+            issues: ["Sample warning"],
             suggestedProfileID: "chrome:Profile 8",
+            sourceApp: slackSource,
             choose: { _, dest in browserChosen.append(dest) },
             closed: { _ in browserClosedCount += 1 }
         )
@@ -1121,14 +1406,21 @@ final class BrowserChooserTests: XCTestCase {
         XCTAssertNotEqual(controller.requestID, mailtoRequestID)
         XCTAssertTrue(controller.shouldCloseOnResignKey)
         XCTAssertEqual(originalWindow.title, "Choose a browser")
-        XCTAssertEqual(originalWindow.contentLayoutRect.size, NSSize(width: 296, height: 184))
+        XCTAssertEqual(originalWindow.contentLayoutRect.width, ChooserView.width)
 
         originalWindow.contentView?.layoutSubtreeIfNeeded()
         scroll.documentView?.layoutSubtreeIfNeeded()
 
-        let browserFooterLabels = allSubviews(of: try XCTUnwrap(originalWindow.contentView)).compactMap { $0 as? NSTextField }
-        XCTAssertEqual(browserFooterLabels.first { $0.identifier?.rawValue == "footer-primary" }?.stringValue, "docs.example.com")
-        XCTAssertEqual(browserFooterLabels.first { $0.identifier?.rawValue == "footer-detail" }?.stringValue, "/guide?tab=1")
+        let browserViews = allSubviews(of: try XCTUnwrap(originalWindow.contentView))
+        let browserHeaderLabels = browserViews.compactMap { $0 as? NSTextField }
+        XCTAssertEqual(browserHeaderLabels.first { $0.identifier?.rawValue == "header-primary" }?.stringValue, "docs.example.com")
+        XCTAssertEqual(browserHeaderLabels.first { $0.identifier?.rawValue == "header-detail" }?.stringValue, "/guide?tab=1")
+        XCTAssertEqual(browserHeaderLabels.first { $0.identifier?.rawValue == "header-detail" }?.isHidden, false)
+        XCTAssertEqual(browserHeaderLabels.first { $0.identifier?.rawValue == "header-source-app" }?.stringValue, "from Slack")
+        XCTAssertEqual(browserViews.first { $0.identifier?.rawValue == "header-source-row" }?.isHidden, false)
+        XCTAssertEqual(browserViews.first { $0.identifier?.rawValue == "header-safe-link-pill" }?.isHidden, false)
+        XCTAssertEqual(browserViews.first { $0.identifier?.rawValue == "header-warning-banner" }?.isHidden, false)
+        XCTAssertEqual(browserViews.first { $0.identifier?.rawValue == "settings-button" }?.isHidden, false)
 
         let browserRows = try XCTUnwrap((scroll.documentView as? NSStackView)?.arrangedSubviews.compactMap { $0 as? NSButton })
         XCTAssertEqual(browserRows.count, 4)
@@ -1149,36 +1441,44 @@ final class BrowserChooserTests: XCTestCase {
         XCTAssertEqual(browserChosen, [.browser(rave)])
         XCTAssertTrue(mailtoChosen.isEmpty)
 
-        // Reuse again for a host-only browser URL without suggestion (1-line footer, no badge)
+        // Reuse again for a host-only browser URL without suggestion, source app, Safe Link, or warnings
         controller.configure(
             url: URL(string: "https://example.com/")!,
             destinations: [.browser(personal), .browser(joe), .browser(safari)],
             issues: [],
             suggestedProfileID: nil,
+            sourceApp: nil,
             choose: { _, dest in browserChosen.append(dest) },
             closed: { _ in browserClosedCount += 1 }
         )
         originalWindow.contentView?.layoutSubtreeIfNeeded()
-        XCTAssertEqual(originalWindow.contentLayoutRect.size, NSSize(width: 296, height: 137))
-        let hostOnlyLabels = allSubviews(of: try XCTUnwrap(originalWindow.contentView)).compactMap { $0 as? NSTextField }
-        XCTAssertEqual(hostOnlyLabels.first { $0.identifier?.rawValue == "footer-primary" }?.stringValue, "example.com")
-        XCTAssertNil(hostOnlyLabels.first { $0.identifier?.rawValue == "footer-detail" })
+        let hostOnlyViews = allSubviews(of: try XCTUnwrap(originalWindow.contentView))
+        let hostOnlyLabels = hostOnlyViews.compactMap { $0 as? NSTextField }
+        XCTAssertEqual(hostOnlyLabels.first { $0.identifier?.rawValue == "header-primary" }?.stringValue, "example.com")
+        XCTAssertEqual(hostOnlyLabels.first { $0.identifier?.rawValue == "header-detail" }?.isHidden, true)
+        XCTAssertEqual(hostOnlyViews.first { $0.identifier?.rawValue == "header-source-row" }?.isHidden, true)
+        XCTAssertEqual(hostOnlyViews.first { $0.identifier?.rawValue == "header-safe-link-pill" }?.isHidden, true)
+        XCTAssertEqual(hostOnlyViews.first { $0.identifier?.rawValue == "header-warning-banner" }?.isHidden, true)
+        XCTAssertEqual(hostOnlyViews.first { $0.identifier?.rawValue == "settings-button" }?.isHidden, false)
         let hostOnlyRows = try XCTUnwrap((scroll.documentView as? NSStackView)?.arrangedSubviews.compactMap { $0 as? NSButton })
         XCTAssertNil(allSubviews(of: hostOnlyRows[0]).compactMap { $0 as? NSTextField }.first { $0.identifier?.rawValue == "suggested" })
 
-        // Reuse back to mailto without subject and verify Copy address text reset from prior Copied state
+        // Reuse back to mailto without subject or source app and verify Copy address text reset from prior Copied state
         let mailtoNoSubject = try XCTUnwrap(MailtoLink.parse(URL(string: "mailto:alice@example.com")!))
         controller.configure(
             mailto: mailtoNoSubject,
             destinations: mailtoDestinations,
+            sourceApp: nil,
             choose: { _, dest in mailtoChosen.append(dest) },
             closed: { _ in mailtoClosedCount += 1 }
         )
         originalWindow.contentView?.layoutSubtreeIfNeeded()
-        XCTAssertEqual(originalWindow.contentLayoutRect.size, NSSize(width: 296, height: 137))
-        let secondMailtoLabels = allSubviews(of: try XCTUnwrap(originalWindow.contentView)).compactMap { $0 as? NSTextField }
-        XCTAssertEqual(secondMailtoLabels.first { $0.identifier?.rawValue == "footer-primary" }?.stringValue, "alice@example.com")
-        XCTAssertNil(secondMailtoLabels.first { $0.identifier?.rawValue == "footer-detail" })
+        let secondMailtoViews = allSubviews(of: try XCTUnwrap(originalWindow.contentView))
+        let secondMailtoLabels = secondMailtoViews.compactMap { $0 as? NSTextField }
+        XCTAssertEqual(secondMailtoLabels.first { $0.identifier?.rawValue == "header-primary" }?.stringValue, "alice@example.com")
+        XCTAssertEqual(secondMailtoLabels.first { $0.identifier?.rawValue == "header-detail" }?.isHidden, true)
+        XCTAssertEqual(secondMailtoViews.first { $0.identifier?.rawValue == "header-source-row" }?.isHidden, true)
+        XCTAssertEqual(secondMailtoViews.first { $0.identifier?.rawValue == "settings-button" }?.isHidden, true)
         let secondMailtoRows = try XCTUnwrap((scroll.documentView as? NSStackView)?.arrangedSubviews.compactMap { $0 as? NSButton })
         XCTAssertEqual(allSubviews(of: secondMailtoRows[0]).compactMap { $0 as? NSTextField }.first { $0.identifier?.rawValue == "mailto-title" }?.stringValue, "Copy address")
         XCTAssertEqual(allSubviews(of: secondMailtoRows[0]).compactMap { $0 as? NSTextField }.first { $0.identifier?.rawValue == "mailto-subtitle" }?.stringValue, "↩")

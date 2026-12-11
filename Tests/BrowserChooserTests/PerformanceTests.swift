@@ -123,7 +123,9 @@ final class PerformanceCorrectnessTests: XCTestCase {
         )
         XCTAssertNotEqual(controller.requestID, prewarmID)
         XCTAssertTrue(controller.shouldCloseOnResignKey)
-        XCTAssertEqual(window.contentLayoutRect.size, NSSize(width: 296, height: 265))
+        let sevenRowHeight = window.contentLayoutRect.height
+        XCTAssertEqual(window.contentLayoutRect.width, ChooserView.width)
+        XCTAssertGreaterThan(sevenRowHeight, 265)
         window.contentView?.layoutSubtreeIfNeeded()
         scroll.documentView?.layoutSubtreeIfNeeded()
         let rows7 = try XCTUnwrap((scroll.documentView as? NSStackView)?.arrangedSubviews)
@@ -139,6 +141,7 @@ final class PerformanceCorrectnessTests: XCTestCase {
         )
         window.contentView?.layoutSubtreeIfNeeded()
         scroll.documentView?.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(window.contentLayoutRect.height, sevenRowHeight)
         scroll.contentView.scroll(to: NSPoint(x: 0, y: 64))
         scroll.reflectScrolledClipView(scroll.contentView)
         XCTAssertGreaterThan(scroll.documentVisibleRect.minY, 0)
@@ -157,7 +160,7 @@ final class PerformanceCorrectnessTests: XCTestCase {
         let rows10 = try XCTUnwrap((scroll.documentView as? NSStackView)?.arrangedSubviews)
         XCTAssertEqual(rows10.count, 10)
 
-        // Shrink to 3 rows -> height shrinks and extra rows return to pool.
+        // Shrink to 3 rows -> height shrinks by 4 * rowHeight and extra rows return to pool.
         controller.configure(
             url: URL(string: "https://four.example.com")!,
             destinations: makeDestinations(3),
@@ -167,7 +170,8 @@ final class PerformanceCorrectnessTests: XCTestCase {
         )
         window.contentView?.layoutSubtreeIfNeeded()
         scroll.documentView?.layoutSubtreeIfNeeded()
-        XCTAssertEqual(window.contentLayoutRect.size, NSSize(width: 296, height: 137))
+        XCTAssertEqual(window.contentLayoutRect.width, ChooserView.width)
+        XCTAssertEqual(window.contentLayoutRect.height, sevenRowHeight - 4 * ChooserView.rowHeight, accuracy: 0.5)
         let rows3 = try XCTUnwrap((scroll.documentView as? NSStackView)?.arrangedSubviews.compactMap { $0 as? NSButton })
         XCTAssertEqual(rows3.count, 3)
 
@@ -181,7 +185,7 @@ final class PerformanceCorrectnessTests: XCTestCase {
         )
         window.contentView?.layoutSubtreeIfNeeded()
         scroll.documentView?.layoutSubtreeIfNeeded()
-        XCTAssertEqual(window.contentLayoutRect.size, NSSize(width: 296, height: 265))
+        XCTAssertEqual(window.contentLayoutRect.size, NSSize(width: ChooserView.width, height: sevenRowHeight))
         let grownRows = try XCTUnwrap((scroll.documentView as? NSStackView)?.arrangedSubviews.compactMap { $0 as? NSButton })
         XCTAssertEqual(grownRows.count, 7)
         let browsers = try grownRows.map { row in
@@ -222,7 +226,7 @@ final class PerformanceCorrectnessTests: XCTestCase {
 
         let enabledCollector = LineCollector()
         let enabledTimer = PerfTimer(enabled: true, sink: { enabledCollector.append($0) })
-        enabledTimer.recordOpen(mode: .chooser, profilesMs: 0.123, rulesMs: 0.045, destMs: 0.012, uiMs: 0.050, showMs: 0.800, totalMs: 1.030, rows: 11, profileCache: .hit, panelReuse: .hit)
+        enabledTimer.recordOpen(mode: .chooser, profilesMs: 0.123, rulesMs: 0.045, destMs: 0.012, uiMs: 0.050, showMs: 0.800, totalMs: 1.030, rows: 11, profileCache: .hit, panelReuse: .hit, sourceApp: "Outlook")
         enabledTimer.recordLaunch(target: .safariWorkspace, orderOutMs: 0.050, dispatchMs: 0.200, activateMs: 0.040, completeMs: 5.000, totalMs: 5.290, status: 0)
         enabledTimer.recordCLI(command: .explainRoute, profilesMs: 0.200, rulesMs: 0.050, totalMs: 0.300)
         enabledTimer.recordWarmup(profilesMs: 0.200, rulesMs: 0.100, uiMs: 12.000, totalMs: 12.300, rows: 11)
@@ -230,6 +234,7 @@ final class PerformanceCorrectnessTests: XCTestCase {
         let lines = enabledCollector.lines
         XCTAssertEqual(lines.count, 4)
         XCTAssertTrue(lines[0].contains("path=open mode=chooser"))
+        XCTAssertTrue(lines[0].contains("source_app=\"Outlook\""))
         XCTAssertTrue(lines[1].contains("path=launch target=safari_workspace"))
         XCTAssertTrue(lines[2].contains("path=cli command=explain_route"))
         XCTAssertTrue(lines[3].contains("path=warmup"))
@@ -256,6 +261,13 @@ final class PerformanceCorrectnessTests: XCTestCase {
         XCTAssertEqual(mailByBundle.size, NSSize(width: 20, height: 20))
         XCTAssertTrue(mailByBundle.representations.contains { $0 is NSBitmapImageRep })
         XCTAssertTrue(mailByBundle === mailByPath)
+
+        let sourceApp = SourceApp(name: "Mail", bundleIdentifier: MailtoConfiguration.appleMailBundleID, bundleURL: mailURL)
+        let smallFirst = try XCTUnwrap(AppAssetCache.shared.icon(for: sourceApp, pointSize: 14))
+        let smallSecond = try XCTUnwrap(AppAssetCache.shared.icon(for: sourceApp, pointSize: 14))
+        XCTAssertEqual(smallFirst.size, NSSize(width: 14, height: 14))
+        XCTAssertTrue(smallFirst.representations.contains { $0 is NSBitmapImageRep })
+        XCTAssertTrue(smallFirst === smallSecond)
     }
 }
 
