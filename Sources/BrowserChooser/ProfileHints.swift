@@ -2,8 +2,16 @@ import Foundation
 
 struct ProfileHint: Equatable, Sendable {
     let profileID: String
+    /// Exact hosts (and their subdomains) that trigger this hint.
+    let hosts: [String]
     /// Each inner array is an AND-group of terms; the hint matches if any group matches the decoded URL.
     let matchAny: [[String]]
+
+    init(profileID: String, hosts: [String] = [], matchAny: [[String]] = []) {
+        self.profileID = profileID
+        self.hosts = hosts
+        self.matchAny = matchAny
+    }
 }
 
 enum ProfileHints {
@@ -11,14 +19,15 @@ enum ProfileHints {
     // Match by profile directory and skip hints whose profile is not installed.
     static let defaultHints: [ProfileHint] = [
         // Chrome Profile 8 ("RAVE Yoga")
-        ProfileHint(profileID: "chrome:Profile 8", matchAny: [
+        ProfileHint(profileID: "chrome:Profile 8", hosts: [
+            "hover.com"
+        ], matchAny: [
             ["rave-yoga"],
             ["rave yoga"],
             ["klaviyo"],
             ["shopify"],
             ["myshopify.com"],
-            ["yogo", "rave"],
-            ["hoover"]
+            ["yogo", "rave"]
         ]),
         // Edge Default ("Personal")
         ProfileHint(profileID: "edge:Default", matchAny: [
@@ -42,20 +51,27 @@ enum ProfileHints {
               ["http", "https"].contains(scheme) else { return nil }
 
         let installedIDs = Set(profiles.map(\.id))
+        let host = target.url.host.flatMap(RuleRouting.normalizedHost)
         let decoded = (target.url.absoluteString.removingPercentEncoding ?? target.url.absoluteString).lowercased()
         let spaceNormalized = decoded.replacingOccurrences(of: "+", with: " ")
 
         for hint in hints {
             guard installedIDs.contains(hint.profileID) else { continue }
-            if matches(hint, decoded: decoded, spaceNormalized: spaceNormalized) {
+            if matches(hint, host: host, decoded: decoded, spaceNormalized: spaceNormalized) {
                 return hint.profileID
             }
         }
         return nil
     }
 
-    private static func matches(_ hint: ProfileHint, decoded: String, spaceNormalized: String) -> Bool {
-        hint.matchAny.contains { group in
+    private static func matches(_ hint: ProfileHint, host: String?, decoded: String, spaceNormalized: String) -> Bool {
+        if let host, hint.hosts.contains(where: { domain in
+            let normalized = domain.lowercased()
+            return host == normalized || host.hasSuffix("." + normalized)
+        }) {
+            return true
+        }
+        return hint.matchAny.contains { group in
             !group.isEmpty && group.allSatisfy { rawTerm in
                 let term = rawTerm.lowercased()
                 if term.contains(" ") {

@@ -735,13 +735,24 @@ final class BrowserChooserTests: XCTestCase {
             "https://admin.shopify.com/store/demo",
             "https://demo-store.myshopify.com/admin",
             "https://app.yogo.dk/rave/schedule",
-            "https://example.com/hoover/report"
+            "https://hover.com/control_panel",
+            "https://www.hover.com/domains",
+            "https://help.hover.com/hc/en-us"
         ] {
             XCTAssertEqual(ProfileHints.suggestedProfileID(for: URL(string: link)!, profiles: profiles), "chrome:Profile 8", link)
         }
 
-        // yogo without rave must NOT match RAVE Yoga
-        XCTAssertNil(ProfileHints.suggestedProfileID(for: URL(string: "https://app.yogo.dk/studio/schedule")!, profiles: profiles))
+        // yogo without rave and non-host "hover" / "hoover" occurrences must NOT match RAVE Yoga
+        for link in [
+            "https://app.yogo.dk/studio/schedule",
+            "https://example.com/hover",
+            "https://example.com/?q=hover.com",
+            "https://example.com/hoover/report",
+            "https://not-hover.com/",
+            "https://hover.com.evil.test/"
+        ] {
+            XCTAssertNil(ProfileHints.suggestedProfileID(for: URL(string: link)!, profiles: profiles), link)
+        }
 
         for link in [
             "https://business.facebook.com/latest/home",
