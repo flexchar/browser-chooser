@@ -101,6 +101,16 @@ final class PhishingGuardTests: XCTestCase {
         }
     }
 
+    func testPersonalServiceDomainsAreProtected() {
+        let guardEngine = PhishingGuard()
+        for raw in ["https://b0rger.dk/", "https://flysas-login.xyz/", "https://sundhed.dk.secure-check.com/", "https://1passw0rd.com/"] {
+            XCTAssertEqual(guardEngine.evaluate(url: URL(string: raw)!).level, .danger, raw)
+        }
+        for raw in ["https://borger.dk/", "https://www.flysas.com/", "https://www.sundhed.dk/", "https://my.1password.eu/", "https://account.proton.me/"] {
+            XCTAssertLessThan(guardEngine.evaluate(url: URL(string: raw)!).level, .warn, raw)
+        }
+    }
+
     func testPunycodeDecoderDecodesKnownVectors() {
         XCTAssertEqual(PunycodeDecoder.decodeLabel("xn--80ak6aa92e"), "аррӏе")
         XCTAssertEqual(PunycodeDecoder.decodeLabel("xn--pple-43d"), "аpple")

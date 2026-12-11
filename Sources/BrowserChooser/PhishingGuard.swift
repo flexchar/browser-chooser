@@ -609,7 +609,15 @@ final class PhishingGuard: @unchecked Sendable {
         "linkedin.com",
         "github.com",
         "cloudflare.com",
-        "1password.com"
+        "1password.com",
+        "borger.dk",
+        "sundhed.dk",
+        "minlaege.dk",
+        "flysas.com",
+        "proton.me",
+        "mastercard.com",
+        "visa.com",
+        "nets.eu"
     ]
 
     static let shortenerDomains: Set<String> = [
@@ -1584,6 +1592,18 @@ final class PhishingGuard: @unchecked Sendable {
             return ["apple.com", "icloud.com", "me.com", "mac.com", "mzstatic.com"]
         case "paypal.com":
             return ["paypal.com", "paypal.me", "paypalobjects.com"]
+        case "1password.com":
+            return ["1password.com", "1password.ca", "1password.eu", "1passwordusercontent.com", "agilebits.com"]
+        case "flysas.com":
+            return ["flysas.com", "sas.dk", "sas.se", "sas.no", "sasgroup.net"]
+        case "proton.me":
+            return ["proton.me", "protonmail.com", "protonmail.ch", "pm.me"]
+        case "mastercard.com":
+            return ["mastercard.com", "mastercard.dk", "mastercard.us"]
+        case "visa.com":
+            return ["visa.com", "visa.dk", "visaeurope.com"]
+        case "nets.eu":
+            return ["nets.eu", "nexigroup.com", "dibs.dk"]
         case "e-boks.dk":
             return ["e-boks.dk", "eboks.dk", "e-boks.com"]
         case "nemlog-in.dk":
