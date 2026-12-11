@@ -135,19 +135,19 @@ enum RouteEvaluator {
         destination: RoutingDestination?,
         profiles: [BrowserProfile],
         ruleStore: RoutingRuleStore
-    ) -> (profile: BrowserProfile?, issue: String?, matchedRule: Bool) {
-        if url.isFileURL || MailtoLink.parse(url) != nil { return (nil, nil, false) }
-        guard let destination else { return (nil, nil, false) }
+    ) -> (profile: BrowserProfile?, issue: String?, matchedRule: Bool, matchedRuleKind: RoutingMatchKind?) {
+        if url.isFileURL || MailtoLink.parse(url) != nil { return (nil, nil, false, nil) }
+        guard let destination else { return (nil, nil, false, nil) }
         // Notion page links need an account choice. A saved browser route would hide that choice.
         if DestinationPresentation.isNotionPage(destination.url) {
-            let hasSavedRoute = RuleRouting.matchingRule(for: destination.url, in: ruleStore.load()) != nil
-            return (nil, hasSavedRoute ? "Choose Notion or a browser for this page. Its saved route is paused." : nil, hasSavedRoute)
+            let matched = RuleRouting.matchingRule(for: destination.url, in: ruleStore.load())
+            return (nil, matched != nil ? "Choose Notion or a browser for this page. Its saved route is paused." : nil, matched != nil, matched?.kind)
         }
-        guard let rule = RuleRouting.matchingRule(for: destination.url, in: ruleStore.load()) else { return (nil, nil, false) }
+        guard let rule = RuleRouting.matchingRule(for: destination.url, in: ruleStore.load()) else { return (nil, nil, false, nil) }
         guard let profile = RuleRouting.availableProfile(for: rule, profiles: profiles) else {
-            return (nil, "Saved route unavailable for \(rule.host). Choose a browser or update Settings.", true)
+            return (nil, "Saved route unavailable for \(rule.host). Choose a browser or update Settings.", true, rule.kind)
         }
-        return (profile, nil, true)
+        return (profile, nil, true, rule.kind)
     }
 }
 
@@ -157,7 +157,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     typealias OpenBrowser = @MainActor (URL, BrowserProfile, @escaping @MainActor (Result<Void, Error>) -> Void) -> Void
     typealias OpenNotion = @MainActor (URL, @escaping @MainActor (Result<Void, Error>) -> Void) -> Void
     private var pendingURLs = URLQueue()
-    private var chooserController: ChooserWindowController?
+    private(set) var chooserController: ChooserWindowController?
     private var reusableChooserController: ChooserWindowController?
     private var entryController: URLEntryWindowController?
     private var settingsController: SettingsWindowController?
@@ -180,8 +180,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let copyFeedbackDelay: TimeInterval
     private let sourceAppResolver: SourceAppResolver
     private let timer: PerfTimer
+    private struct ActiveChooserContext {
+        let url: URL
+        let profiles: [BrowserProfile]
+        let baseIssues: [String]
+        let suggestedProfileID: String?
+        let sourceApp: SourceApp?
+        let destination: RoutingDestination?
+        let alreadyOrdered: Bool
+        let matchedProfileAvailable: Bool
+        let matchedRuleKind: RoutingMatchKind?
+    }
+
+    private struct ActiveMailtoContext {
+        let mailto: MailtoLink
+        let destinations: [MailtoDestination]
+        let sourceApp: SourceApp?
+    }
+
     private var automaticURL: URL?
     private var activeGuardTask: Task<Void, Never>?
+    private var activeChooserContext: ActiveChooserContext?
+    private var activeMailtoContext: ActiveMailtoContext?
     private var deferredFailure: (url: URL, sourceApp: SourceApp?, profiles: [BrowserProfile], issues: [String])?
     private var deferredManualError: Error?
     private var focusHandedToBrowser = false
@@ -291,7 +311,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let tStart = timer.now()
         _ = ruleStore.load()
-        phishingGuard.warmUp()
         seenDomainStore.warmUp()
         let tRules = timer.now()
         let available = availableProfilesWithMetrics()
@@ -380,7 +399,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             url: url,
             resolvedDestination: destination,
             rules: loadedRules,
-            hasProfileHint: suggestedProfileID != nil,
             seenStore: seenDomainStore,
             isEnabled: guardSettings.isEnabled
         )
@@ -390,7 +408,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let guardMs = PerfTimer.ms(from: tRules, to: tGuard)
         let cacheState: PerfTimer.CacheState = available.allCacheHits ? .hit : .miss
 
-        if let profile = decision.profile, guardAssessment.level != .danger {
+        let shouldPauseAutoRoute = Self.shouldPauseAutoRoute(
+            assessment: guardAssessment,
+            matchedRuleKind: decision.matchedRuleKind
+        )
+
+        if let profile = decision.profile, !shouldPauseAutoRoute {
             automaticURL = url
             let id = UUID()
             guard launchGate.begin(id) else { automaticURL = nil; pendingURLs.enqueue(incoming); return }
@@ -434,18 +457,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             return
         }
-        let guardIssues: [String] = (decision.profile != nil && guardAssessment.level == .danger)
+        let baseIssues = available.snapshot.issues + (decision.issue.map { [$0] } ?? [])
+        let guardIssues: [String] = (decision.profile != nil && shouldPauseAutoRoute)
             ? ["Saved route paused by phishing guard."]
             : []
         presentChooser(
             url,
             profiles: available.snapshot.profiles,
-            issues: available.snapshot.issues + (decision.issue.map { [$0] } ?? []) + guardIssues,
+            issues: baseIssues + guardIssues,
+            baseIssues: baseIssues,
             suggestedProfileID: suggestedProfileID,
             sourceApp: sourceApp,
             destination: destination,
             guardAssessment: guardAssessment,
             alreadyOrdered: profileProvider == nil,
+            matchedProfileAvailable: decision.profile != nil,
+            matchedRuleKind: decision.matchedRuleKind,
             tStart: tStart,
             profilesMs: profilesMs,
             rulesMs: rulesMs,
@@ -523,6 +550,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let tUIEnd = timer.now()
 
         chooserController = controller
+        activeChooserContext = nil
+        activeMailtoContext = ActiveMailtoContext(mailto: mailto, destinations: destinations, sourceApp: sourceApp)
         NSApp.activate(ignoringOtherApps: true)
         controller.present()
         let tShowEnd = timer.now()
@@ -602,15 +631,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private static func shouldPauseAutoRoute(
+        assessment: PhishingAssessment,
+        matchedRuleKind: RoutingMatchKind?
+    ) -> Bool {
+        if assessment.level == .danger { return true }
+        if assessment.level >= .warn, let kind = matchedRuleKind, kind != .host {
+            return true
+        }
+        return false
+    }
+
     private func presentChooser(
         _ url: URL,
         profiles: [BrowserProfile],
         issues: [String],
+        baseIssues: [String]? = nil,
         suggestedProfileID: String? = nil,
         sourceApp: SourceApp? = nil,
         destination: RoutingDestination? = nil,
         guardAssessment: PhishingAssessment? = nil,
         alreadyOrdered: Bool = false,
+        matchedProfileAvailable: Bool = false,
+        matchedRuleKind: RoutingMatchKind? = nil,
         tStart: UInt64 = 0,
         profilesMs: Double = 0,
         rulesMs: Double = 0,
@@ -623,7 +666,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             url: url,
             resolvedDestination: resolved,
             rules: ruleStore.load(),
-            hasProfileHint: suggestedProfileID != nil,
             seenStore: seenDomainStore,
             isEnabled: guardSettings.isEnabled
         )
@@ -648,12 +690,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             )
             return
         }
+        let suggestionForDisplay: String? = assessment.level == .danger ? nil : suggestedProfileID
         let destinations = DestinationPresentation.destinations(
             for: url,
             profiles: profiles,
             resolvedDestination: resolved,
             alreadyOrdered: alreadyOrdered,
-            suggestedProfileID: suggestedProfileID,
+            suggestedProfileID: suggestionForDisplay,
             notionInstalled: notionAvailable
         )
         let tDestEnd = timer.now()
@@ -678,10 +721,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let effectiveSuggestion: String? = {
-            guard let suggestedProfileID,
+            guard let suggestionForDisplay,
                   case .browser(let first) = destinations.first,
-                  first.id == suggestedProfileID else { return nil }
-            return suggestedProfileID
+                  first.id == suggestionForDisplay else { return nil }
+            return suggestionForDisplay
         }()
 
         let onSettings: @MainActor () -> Void = { [weak self] in self?.showSettings() }
@@ -726,26 +769,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let tUIEnd = timer.now()
 
         chooserController = controller
+        activeMailtoContext = nil
+        activeChooserContext = ActiveChooserContext(
+            url: url,
+            profiles: profiles,
+            baseIssues: baseIssues ?? issues,
+            suggestedProfileID: suggestedProfileID,
+            sourceApp: sourceApp,
+            destination: resolved,
+            alreadyOrdered: alreadyOrdered,
+            matchedProfileAvailable: matchedProfileAvailable,
+            matchedRuleKind: matchedRuleKind
+        )
         NSApp.activate(ignoringOtherApps: true)
         controller.present()
         let tShowEnd = timer.now()
 
-        // Optional async RDAP domain age check (OFF by default; never blocks chooser presentation)
-        activeGuardTask?.cancel()
-        activeGuardTask = nil
-        if guardSettings.isEnabled && guardSettings.checkDomainAgeOnline,
-           let regDomain = assessment.registrableDomain {
-            let expectedRequestID = controller.requestID
-            let checker = domainAgeChecker
-            activeGuardTask = Task { [weak self, weak controller] in
-                guard let signal = await checker.check(registrableDomain: regDomain),
-                      !Task.isCancelled else { return }
-                guard let self, let controller,
-                      self.chooserController === controller,
-                      controller.requestID == expectedRequestID else { return }
-                controller.appendGuardSignals([signal])
-            }
-        }
+        startDomainAgeCheckIfNeeded(for: assessment, controller: controller)
 
         timer.recordOpen(
             mode: .chooser,
@@ -808,12 +848,103 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DestinationLauncher.open(url, in: destination, browserOpener: browserOpener, notionOpener: notionOpener, completion: completion)
     }
 
+    private func startDomainAgeCheckIfNeeded(for assessment: PhishingAssessment, controller: ChooserWindowController) {
+        activeGuardTask?.cancel()
+        activeGuardTask = nil
+        // Optional async RDAP domain age check (OFF by default; unseen domains only; never blocks presentation)
+        guard guardSettings.isEnabled && guardSettings.checkDomainAgeOnline,
+              assessment.hasFirstVisit,
+              let regDomain = assessment.registrableDomain else {
+            return
+        }
+        let expectedRequestID = controller.requestID
+        let checker = domainAgeChecker
+        activeGuardTask = Task { [weak self, weak controller] in
+            guard let signal = await checker.check(registrableDomain: regDomain, isUnseen: true),
+                  !Task.isCancelled else { return }
+            guard let self, let controller,
+                  self.chooserController === controller,
+                  controller.requestID == expectedRequestID else { return }
+            controller.appendGuardSignals([signal])
+        }
+    }
+
+    func reevaluateActiveChooserAfterSettings() {
+        guard let chooser = chooserController else { return }
+        if let ctx = activeChooserContext {
+            let newAssessment = phishingGuard.evaluate(
+                url: ctx.url,
+                resolvedDestination: ctx.destination,
+                rules: ruleStore.load(),
+                seenStore: seenDomainStore,
+                isEnabled: guardSettings.isEnabled
+            )
+            let suggestionForDisplay: String? = newAssessment.level == .danger ? nil : ctx.suggestedProfileID
+            let destinations = DestinationPresentation.destinations(
+                for: ctx.url,
+                profiles: ctx.profiles,
+                resolvedDestination: ctx.destination,
+                alreadyOrdered: ctx.alreadyOrdered,
+                suggestedProfileID: suggestionForDisplay,
+                notionInstalled: notionAvailable
+            )
+            let effectiveSuggestion: String? = {
+                guard let suggestionForDisplay,
+                      case .browser(let first) = destinations.first,
+                      first.id == suggestionForDisplay else { return nil }
+                return suggestionForDisplay
+            }()
+            let pausedByGuard = ctx.matchedProfileAvailable && Self.shouldPauseAutoRoute(
+                assessment: newAssessment,
+                matchedRuleKind: ctx.matchedRuleKind
+            )
+            let issues = ctx.baseIssues + (pausedByGuard ? ["Saved route paused by phishing guard."] : [])
+            let onSettings: @MainActor () -> Void = { [weak self] in self?.showSettings() }
+            let onChoose: @MainActor (ChooserWindowController, ChooserDestination) -> Void = { [weak self] controller, dest in
+                self?.launch(ctx.url, in: dest, from: controller, registrableDomain: newAssessment.registrableDomain)
+            }
+            let onClosed: @MainActor (ChooserWindowController) -> Void = { [weak self] controller in
+                self?.chooserDidClose(controller)
+            }
+            chooser.configure(
+                url: ctx.url,
+                destinations: destinations,
+                issues: issues,
+                suggestedProfileID: effectiveSuggestion,
+                sourceApp: ctx.sourceApp,
+                guardAssessment: newAssessment,
+                settings: onSettings,
+                choose: onChoose,
+                closed: onClosed
+            )
+            startDomainAgeCheckIfNeeded(for: newAssessment, controller: chooser)
+        } else if let ctx = activeMailtoContext {
+            let newAssessment = phishingGuard.evaluate(mailto: ctx.mailto, isEnabled: guardSettings.isEnabled)
+            let onChoose: @MainActor (ChooserWindowController, MailtoDestination) -> Void = { [weak self] controller, dest in
+                self?.launchMailto(ctx.mailto, in: dest, from: controller)
+            }
+            let onClosed: @MainActor (ChooserWindowController) -> Void = { [weak self] controller in
+                self?.chooserDidClose(controller)
+            }
+            chooser.configure(
+                mailto: ctx.mailto,
+                destinations: ctx.destinations,
+                sourceApp: ctx.sourceApp,
+                guardAssessment: newAssessment,
+                choose: onChoose,
+                closed: onClosed
+            )
+        }
+    }
+
     private func chooserDidClose(_ controller: ChooserWindowController) {
         activeGuardTask?.cancel()
         activeGuardTask = nil
         _ = launchGate.finish(controller.requestID)
         guard chooserController === controller else { return }
         chooserController = nil
+        activeChooserContext = nil
+        activeMailtoContext = nil
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.presentNextIfNeeded()
@@ -860,6 +991,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self else { return }
             self.settingsController = nil
             if let chooser = self.chooserController {
+                self.reevaluateActiveChooserAfterSettings()
                 NSApp.activate(ignoringOtherApps: true)
                 chooser.resumeAfterSettings()
                 if let error = self.deferredManualError { self.deferredManualError = nil; self.showLaunchError(error, for: chooser) }

@@ -25,7 +25,8 @@ final class ChooserWindowController: NSWindowController {
         choose: @escaping @MainActor (ChooserWindowController, ChooserDestination) -> Void,
         closed: @escaping @MainActor (ChooserWindowController) -> Void
     ) {
-        let rows = Self.browserRowItems(for: destinations, suggestedProfileID: suggestedProfileID)
+        let effectiveSuggested = guardAssessment.level == .danger ? nil : suggestedProfileID
+        let rows = Self.browserRowItems(for: destinations, suggestedProfileID: effectiveSuggested)
         let header = URLDisplayFormatter.header(for: url, issues: issues)
         self.init(
             title: "Choose a browser",
@@ -168,7 +169,8 @@ final class ChooserWindowController: NSWindowController {
         choose: @escaping @MainActor (ChooserWindowController, ChooserDestination) -> Void,
         closed: @escaping @MainActor (ChooserWindowController) -> Void
     ) {
-        let rows = Self.browserRowItems(for: destinations, suggestedProfileID: suggestedProfileID)
+        let effectiveSuggested = guardAssessment.level == .danger ? nil : suggestedProfileID
+        let rows = Self.browserRowItems(for: destinations, suggestedProfileID: effectiveSuggested)
         let header = URLDisplayFormatter.header(for: url, issues: issues)
         configure(
             title: "Choose a browser",
@@ -265,19 +267,15 @@ final class ChooserWindowController: NSWindowController {
         let newSize = chooserView.contentSize(forRowCount: currentRowCount)
         guard newSize != lastContentSize else { return }
         let oldFrame = window.frame
-        let heightDelta = newSize.height - oldFrame.height
-        let updatedFrame = NSRect(
-            x: oldFrame.origin.x,
-            y: oldFrame.origin.y - heightDelta,
-            width: newSize.width,
-            height: newSize.height
-        )
+        let visibleFrame = window.screen?.visibleFrame ?? NSScreen.main?.visibleFrame
+        let updatedFrame = ChooserPlacement.resizedFrame(from: oldFrame, to: newSize, in: visibleFrame)
         lastContentSize = newSize
         window.setFrame(updatedFrame, display: true)
         window.invalidateShadow()
     }
 
     func present() {
+        chooserView.clearDangerConfirm()
         chooserView.activateKeyMonitor()
         window?.makeKeyAndOrderFront(nil)
     }
@@ -299,7 +297,10 @@ final class ChooserWindowController: NSWindowController {
         return true
     }
 
-    func finishLaunch() { isLaunching = false }
+    func finishLaunch() {
+        isLaunching = false
+        chooserView.clearDangerConfirm()
+    }
     func showCopiedFeedback(at index: Int = 0) { chooserView.showCopiedFeedback(at: index) }
     func activateSelectedRow() { chooserView.activateSelectedRow() }
     func activateRow(at index: Int) { chooserView.activateRow(at: index) }
@@ -383,6 +384,32 @@ enum ChooserPlacement {
             y: min(max(y, visibleFrame.minY + margin), visibleFrame.maxY - margin - height),
             width: width, height: height
         )
+    }
+
+    static func resizedFrame(from oldFrame: NSRect, to newSize: NSSize, in visibleFrame: NSRect?) -> NSRect {
+        let heightDelta = newSize.height - oldFrame.height
+        var frame = NSRect(
+            x: oldFrame.origin.x,
+            y: oldFrame.origin.y - heightDelta,
+            width: newSize.width,
+            height: newSize.height
+        )
+        if let visibleFrame {
+            let margin: CGFloat = 12
+            let width = min(frame.width, max(0, visibleFrame.width - 2 * margin))
+            let height = min(frame.height, max(0, visibleFrame.height - 2 * margin))
+            let minX = visibleFrame.minX + margin
+            let maxX = max(minX, visibleFrame.maxX - margin - width)
+            let minY = visibleFrame.minY + margin
+            let maxY = max(minY, visibleFrame.maxY - margin - height)
+            frame = NSRect(
+                x: min(max(frame.origin.x, minX), maxX),
+                y: min(max(frame.origin.y, minY), maxY),
+                width: width,
+                height: height
+            )
+        }
+        return frame
     }
 }
 
@@ -861,6 +888,7 @@ final class ChooserView: NSViewController {
 
         if !hasCopiedFeedback && rows == rowItems && activeRows.count == rows.count {
             for (index, row) in activeRows.enumerated() {
+                row.resetHover()
                 row.isDangerMode = isDanger
                 row.isDangerArmed = false
                 row.isSelectedRow = selectedIndex == index
@@ -874,6 +902,7 @@ final class ChooserView: NSViewController {
 
         while activeRows.count > rows.count {
             let row = activeRows.removeLast()
+            row.resetHover()
             if let constraint = activeWidthConstraints.removeValue(forKey: ObjectIdentifier(row)) {
                 constraint.isActive = false
             }
@@ -894,6 +923,7 @@ final class ChooserView: NSViewController {
         for (index, item) in rows.enumerated() {
             let row = activeRows[index]
             row.tag = index
+            row.resetHover()
             row.configure(item: item, shortcut: index < 9 ? index + 1 : nil)
             row.isDangerMode = isDanger
             row.isDangerArmed = false
@@ -904,17 +934,20 @@ final class ChooserView: NSViewController {
 
     func appendGuardSignals(_ signals: [PhishingSignal]) {
         guard let header = lastHeader else { return }
+        let previousLevel = lastGuardAssessment.level
         let merged = lastGuardAssessment.merging(signals)
         guard merged != lastGuardAssessment else { return }
+        let newlyEscalatedToDanger = previousLevel != .danger && merged.level == .danger
+        let preserveDangerConfirm = previousLevel == .danger && merged.level == .danger && pendingDangerConfirmIndex != nil
         updateHeader(
             header,
             sourceApp: lastSourceApp,
             issues: lastIssues ?? [],
             guardAssessment: merged,
-            showSettingsButton: lastShowSettingsButton ?? true
+            showSettingsButton: lastShowSettingsButton ?? true,
+            preserveDangerConfirm: preserveDangerConfirm
         )
-        let isDanger = merged.level == .danger
-        if isDanger {
+        if newlyEscalatedToDanger {
             selectedIndex = nil
             pendingDangerConfirmIndex = nil
             for row in activeRows {
@@ -930,14 +963,15 @@ final class ChooserView: NSViewController {
         sourceApp: SourceApp?,
         issues: [String],
         guardAssessment: PhishingAssessment,
-        showSettingsButton: Bool
+        showSettingsButton: Bool,
+        preserveDangerConfirm: Bool = false
     ) {
         let isFirst = !hasConfiguredHeader
         let settingsChanged = isFirst || lastShowSettingsButton != showSettingsButton
         let sourceChanged = isFirst || lastSourceApp != sourceApp
         let headerChanged = isFirst || lastHeader != header
         let issuesChanged = isFirst || lastIssues != issues
-        let guardChanged = isFirst || lastGuardAssessment != guardAssessment || !guardConfirmLabel.isHidden
+        let guardChanged = isFirst || lastGuardAssessment != guardAssessment || (!preserveDangerConfirm && !guardConfirmLabel.isHidden)
 
         guard settingsChanged || sourceChanged || headerChanged || issuesChanged || guardChanged else {
             return
@@ -1021,7 +1055,7 @@ final class ChooserView: NSViewController {
 
         if guardChanged {
             lastGuardAssessment = guardAssessment
-            applyGuardAppearance(guardAssessment)
+            applyGuardAppearance(guardAssessment, preserveDangerConfirm: preserveDangerConfirm)
         }
 
         badgesRow.isHidden = safeLinkPill.isHidden && guardInfoChip.isHidden
@@ -1059,9 +1093,11 @@ final class ChooserView: NSViewController {
         }
     }
 
-    private func applyGuardAppearance(_ assessment: PhishingAssessment) {
-        guardConfirmLabel.isHidden = true
-        guardConfirmLabel.stringValue = ""
+    private func applyGuardAppearance(_ assessment: PhishingAssessment, preserveDangerConfirm: Bool = false) {
+        if !preserveDangerConfirm {
+            guardConfirmLabel.isHidden = true
+            guardConfirmLabel.stringValue = ""
+        }
 
         switch assessment.level {
         case .none:
@@ -1204,7 +1240,7 @@ final class ChooserView: NSViewController {
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self else { return event }
             guard self.view.window === NSApp.keyWindow, self.view.window?.attachedSheet == nil else { return event }
-            return self.handleKeyDown(keyCode: event.keyCode, characters: event.characters) ? nil : event
+            return self.handleKeyDown(keyCode: event.keyCode, characters: event.characters, isARepeat: event.isARepeat) ? nil : event
         }
     }
 
@@ -1244,7 +1280,7 @@ final class ChooserView: NSViewController {
         scroll.reflectScrolledClipView(scroll.contentView)
     }
 
-    func handleKeyDown(keyCode: UInt16, characters: String?) -> Bool {
+    func handleKeyDown(keyCode: UInt16, characters: String?, isARepeat: Bool = false) -> Bool {
         let isDanger = lastGuardAssessment.level == .danger
         switch keyCode {
         case 53: // Escape
@@ -1270,8 +1306,9 @@ final class ChooserView: NSViewController {
             if let text = characters, let number = Int(text), (1...min(9, rowCount)).contains(number) {
                 let targetIndex = number - 1
                 if isDanger {
+                    if isARepeat { return true }
                     if pendingDangerConfirmIndex == targetIndex {
-                        pendingDangerConfirmIndex = nil
+                        clearDangerConfirm()
                         activateRow(at: targetIndex)
                     } else {
                         armDangerConfirm(forRowIndex: targetIndex, number: number)
@@ -1285,14 +1322,48 @@ final class ChooserView: NSViewController {
         }
     }
 
-    private func armDangerConfirm(forRowIndex index: Int, number: Int) {
+    func handleRowClick(at index: Int) {
+        guard (0..<rowCount).contains(index) else { return }
+        if lastGuardAssessment.level == .danger {
+            if pendingDangerConfirmIndex == index {
+                clearDangerConfirm()
+                activateRow(at: index)
+            } else {
+                armDangerConfirm(forRowIndex: index, triggeredByClick: true)
+            }
+            return
+        }
+        activateRow(at: index)
+    }
+
+    func clearDangerConfirm() {
+        let wasVisible = !guardConfirmLabel.isHidden
+        pendingDangerConfirmIndex = nil
+        for row in activeRows {
+            row.isDangerArmed = false
+        }
+        guardConfirmLabel.isHidden = true
+        guardConfirmLabel.stringValue = ""
+        if wasVisible {
+            cachedHeaderHeight = ceil(headerContainer.fittingSize.height)
+            onPreferredSizeChanged?()
+        }
+    }
+
+    private func armDangerConfirm(forRowIndex index: Int, number: Int? = nil, triggeredByClick: Bool = false) {
         guard activeRows.indices.contains(index) else { return }
         pendingDangerConfirmIndex = index
         for (i, item) in activeRows.enumerated() {
             item.isDangerArmed = (i == index)
         }
         let wasHidden = guardConfirmLabel.isHidden
-        guardConfirmLabel.stringValue = "press \(number) again to open anyway"
+        if triggeredByClick {
+            guardConfirmLabel.stringValue = "click again to open anyway"
+        } else if let number {
+            guardConfirmLabel.stringValue = "press \(number) again to open anyway"
+        } else {
+            guardConfirmLabel.stringValue = "select again to open anyway"
+        }
         guardConfirmLabel.isHidden = false
         if wasHidden {
             cachedHeaderHeight = ceil(headerContainer.fittingSize.height)
@@ -1324,7 +1395,7 @@ final class ChooserView: NSViewController {
         }
     }
 
-    @objc private func selectRow(_ sender: NSButton) { activateRow(at: sender.tag) }
+    @objc private func selectRow(_ sender: NSButton) { handleRowClick(at: sender.tag) }
     @objc private func openSettings() { settings() }
 }
 
@@ -1341,10 +1412,20 @@ private final class ChooserRowButton: NSButton {
     }
 
     var isSelectedRow = false { didSet { updateBackground() } }
-    var isDangerMode = false { didSet { if !isDangerMode { isHovered = false }; updateBackground() } }
+    var isDangerMode = false {
+        didSet {
+            if !isDangerMode { isHovered = false }
+            if mode == .browser { updateSuggestedBadge(isSuggested && !isDangerMode) }
+            updateBackground()
+        }
+    }
     var isDangerArmed = false { didSet { updateBackground() } }
     private var isHovered = false { didSet { updateBackground() } }
     var onHover: (() -> Void)?
+
+    func resetHover() {
+        if isHovered { isHovered = false }
+    }
 
     private var mode: Mode = .none
     private var isSuggested = false
@@ -1496,7 +1577,7 @@ private final class ChooserRowButton: NSButton {
         case .browser(let destination, let suggested):
             ensureBrowserMode()
             isSuggested = suggested
-            updateSuggestedBadge(suggested)
+            updateSuggestedBadge(suggested && !isDangerMode)
             toolTip = destination == .notion ? "Opens with accounts signed into Notion" : destination.displayName
             setAccessibilityLabel(suggested ? "\(destination.displayName), suggested" : destination.displayName)
 

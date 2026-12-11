@@ -484,7 +484,6 @@ final class PerformanceBenchmarks: XCTestCase {
         let typicalURL = URL(string: "https://docs.example.org/workspace/items/42?ref=internal")!
         let phishURL = URL(string: "https://micros0ft-security.com/account/verify?id=abc")!
         let prewarmedGuard = PhishingGuard()
-        prewarmedGuard.warmUp()
 
         let beforeGuardTypical = measureStats {
             let fresh = PhishingGuard()

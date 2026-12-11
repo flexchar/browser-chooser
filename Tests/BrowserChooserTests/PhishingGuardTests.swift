@@ -128,8 +128,6 @@ final class PhishingGuardTests: XCTestCase {
             "https://mitid.verify-account.example/",
             "https://lvc.dk.evil.example/invoice",
             "https://joejuice-payroll.example/payslip",
-            "https://evil.example/paypal/login",
-            "https://evil.example/microsoft.com/verify",
             "https://microsoft-login.github.io/auth"
         ]
 
@@ -141,6 +139,16 @@ final class PhishingGuardTests: XCTestCase {
                 result.signals.contains { $0.kind == .brandInOtherDomain },
                 "Expected brandInOtherDomain for \(raw), got \(result.signals)"
             )
+        }
+
+        // Path-only brand matches stay warn at most even with lure words
+        for raw in [
+            "https://evil.example/paypal/login",
+            "https://evil.example/microsoft.com/verify"
+        ] {
+            let result = guardEngine.evaluate(url: URL(string: raw)!)
+            XCTAssertEqual(result.level, .warn, "Expected warn for path-only \(raw), got \(result.signals)")
+            XCTAssertTrue(result.signals.contains { $0.kind == .brandInOtherDomain }, raw)
         }
     }
 
@@ -238,9 +246,13 @@ final class PhishingGuardTests: XCTestCase {
         XCTAssertEqual(ipv6.level, .warn)
         XCTAssertTrue(ipv6.signals.contains { $0.kind == .rawIPHost })
 
-        let userinfo = guardEngine.evaluate(url: URL(string: "https://microsoft.com@example.com/page")!, seenStore: store)
-        XCTAssertEqual(userinfo.level, .warn)
-        XCTAssertTrue(userinfo.signals.contains { $0.kind == .urlUserinfo })
+        let userinfoDot = guardEngine.evaluate(url: URL(string: "https://microsoft.com@example.com/page")!, seenStore: store)
+        XCTAssertEqual(userinfoDot.level, .danger)
+        XCTAssertTrue(userinfoDot.signals.contains { $0.kind == .urlUserinfo })
+
+        let userinfoPlain = guardEngine.evaluate(url: URL(string: "https://user@example.com/page")!, seenStore: store)
+        XCTAssertEqual(userinfoPlain.level, .warn)
+        XCTAssertTrue(userinfoPlain.signals.contains { $0.kind == .urlUserinfo })
 
         let oddPort = guardEngine.evaluate(url: URL(string: "https://example.com:8443/page")!, seenStore: store)
         XCTAssertEqual(oddPort.level, .warn)
@@ -273,13 +285,21 @@ final class PhishingGuardTests: XCTestCase {
         XCTAssertEqual(teamsBitlyResult.level, .warn)
         XCTAssertTrue(teamsBitlyResult.signals.contains { $0.kind == .linkShortener })
 
-        // Open redirect on non-Microsoft host -> warn
+        // Open redirect on unseen non-Microsoft host -> warn
         let openRedirect = guardEngine.evaluate(
-            url: URL(string: "https://example.com/click?next=https%3A%2F%2Fother.example.org%2Flanding")!,
+            url: URL(string: "https://unseen-click.example/click?next=https%3A%2F%2Fother.example.org%2Flanding")!,
             seenStore: store
         )
         XCTAssertEqual(openRedirect.level, .warn)
         XCTAssertTrue(openRedirect.signals.contains { $0.kind == .openRedirect })
+
+        // Known redirector google.com/url -> warn even though google.com is known
+        let googleRedirect = guardEngine.evaluate(
+            url: URL(string: "https://www.google.com/url?q=https%3A%2F%2Fother.example.org%2Flanding")!,
+            seenStore: store
+        )
+        XCTAssertEqual(googleRedirect.level, .warn)
+        XCTAssertTrue(googleRedirect.signals.contains { $0.kind == .openRedirect })
 
         // Same-domain redirect on non-Microsoft host -> clean
         let sameDomainRedirect = guardEngine.evaluate(
@@ -288,7 +308,7 @@ final class PhishingGuardTests: XCTestCase {
         )
         XCTAssertEqual(sameDomainRedirect.level, .none)
 
-        // Microsoft host with external redirect_uri -> clean
+        // Microsoft host with external benign redirect_uri -> clean
         let msRedirect = guardEngine.evaluate(
             url: URL(string: "https://login.microsoftonline.com/common?redirect_uri=https%3A%2F%2Fexample.com")!,
             seenStore: store
@@ -329,7 +349,8 @@ final class PhishingGuardTests: XCTestCase {
             "https://unseen-hr.example/payslip/2026",
             "https://unseen-dk.example/loenseddel",
             "https://unseen-dk.example/faktura/betaling",
-            "https://unseen-dk.example/lon/januar",
+            "https://unseen-dk.example/loen/januar",
+            "https://unseen-dk.example/l%C3%B8n/januar",
             "https://unseen-dk.example/sikkerhed/adgangskode"
         ] {
             let result = guardEngine.evaluate(url: URL(string: raw)!, seenStore: store)
@@ -358,27 +379,40 @@ final class PhishingGuardTests: XCTestCase {
         }
         let guardEngine = PhishingGuard()
 
-        // First visit to github.com/flexchar -> info ("first visit")
-        let firstVisit = guardEngine.evaluate(url: URL(string: "https://github.com/flexchar")!, seenStore: store)
+        // First visit to an unseen non-protected domain -> info ("first visit")
+        let firstVisit = guardEngine.evaluate(url: URL(string: "https://unseen-blog.example/post")!, seenStore: store)
         XCTAssertEqual(firstVisit.level, .info)
         XCTAssertEqual(firstVisit.infoChipText, "first visit")
         XCTAssertTrue(firstVisit.signals.contains { $0.kind == .firstVisit })
+
+        // Protected official domains count as known (no "first visit" chip)
+        for official in [
+            "https://skat.dk/",
+            "https://mitid.dk/",
+            "https://github.com/flexchar",
+            "https://teams.microsoft.com/"
+        ] {
+            let res = guardEngine.evaluate(url: URL(string: official)!, seenStore: store)
+            XCTAssertEqual(res.level, .none, "Expected no first-visit chip on \(official), got \(res.signals)")
+            XCTAssertFalse(res.hasFirstVisit, official)
+        }
 
         // Routing rule treats domain as known
         let rule = RoutingRule(host: "docs.ruled.example", profileID: "safari:safari")
         let withRule = guardEngine.evaluate(url: URL(string: "https://app.ruled.example/page")!, rules: [rule], seenStore: store)
         XCTAssertEqual(withRule.level, .none)
 
-        // Profile hint host (hover.com) or active hint treats domain as known
+        // Profile hint host (hover.com) treats domain as known, but query-string hint keywords do NOT
         let withHintHost = guardEngine.evaluate(url: URL(string: "https://www.hover.com/control_panel")!, seenStore: store)
         XCTAssertEqual(withHintHost.level, .none)
 
-        let withActiveHint = guardEngine.evaluate(url: URL(string: "https://hinted.example/page")!, hasProfileHint: true, seenStore: store)
-        XCTAssertEqual(withActiveHint.level, .none)
+        let queryHintPhish = guardEngine.evaluate(url: URL(string: "https://evil-phish.example/login/password?ref=shopify")!, seenStore: store)
+        XCTAssertEqual(queryHintPhish.level, .warn)
+        XCTAssertTrue(queryHintPhish.signals.contains { $0.kind == .credentialLureOnNewDomain })
 
-        // After recording github.com as seen -> clean
-        store.record(registrableDomain: "github.com")
-        let secondVisit = guardEngine.evaluate(url: URL(string: "https://github.com/flexchar")!, seenStore: store)
+        // After recording unseen-blog.example as seen -> clean
+        store.record(registrableDomain: "unseen-blog.example")
+        let secondVisit = guardEngine.evaluate(url: URL(string: "https://unseen-blog.example/post")!, seenStore: store)
         XCTAssertEqual(secondVisit.level, .none)
     }
 
@@ -441,6 +475,7 @@ final class PhishingGuardTests: XCTestCase {
         XCTAssertTrue(store.contains(registrableDomain: "secret-client.example"))
         XCTAssertTrue(store.contains(registrableDomain: "SECRET-CLIENT.EXAMPLE"))
 
+        store.flushPendingWrites()
         let rawText = try String(contentsOf: fileURL, encoding: .utf8)
         XCTAssertFalse(rawText.contains("secret-client"), "Plaintext domain must never be written to disk")
         XCTAssertFalse(rawText.contains("example"), "Plaintext domain must never be written to disk")
@@ -508,26 +543,27 @@ final class PhishingGuardTests: XCTestCase {
         )
 
         // 1. Toggle OFF -> fetcher NEVER called
-        let offResult = await checker.check(registrableDomain: "fresh-phish.example")
+        let offResult = await checker.check(registrableDomain: "fresh-phish-demo.com")
         XCTAssertNil(offResult)
         XCTAssertEqual(recorder.recordedURLs.count, 0, "RDAP must never be called when toggle is off")
 
         // 2. Toggle ON -> young domain (< 30 days) flagged, called with ONLY registrable domain
         settings.checkDomainAgeOnline = true
         recorder.responseJSON = #"{"events":[{"eventAction":"registration","eventDate":"2026-12-06T10:00:00Z"}]}"#
-        let youngSignal = await checker.check(registrableDomain: "fresh-phish.example")
-        XCTAssertEqual(recorder.recordedURLs.map(\.absoluteString), ["https://rdap.org/domain/fresh-phish.example"])
+        let youngSignal = await checker.check(registrableDomain: "fresh-phish-demo.com")
+        XCTAssertEqual(recorder.recordedURLs.map(\.absoluteString), ["https://rdap.org/domain/fresh-phish-demo.com"])
         XCTAssertEqual(youngSignal?.kind, .newlyRegisteredDomain)
         XCTAssertEqual(youngSignal?.severity, .warn)
         XCTAssertEqual(youngSignal?.reason, "Domain registered 5 days ago")
 
         // 3. Second call within 7 days hits disk cache (no second network call) and stores NO plaintext domain on disk
-        let cachedSignal = await checker.check(registrableDomain: "fresh-phish.example")
+        let cachedSignal = await checker.check(registrableDomain: "fresh-phish-demo.com")
         XCTAssertEqual(recorder.recordedURLs.count, 1, "Second lookup must hit 7-day cache")
         XCTAssertEqual(cachedSignal, youngSignal)
 
+        checker.flushPendingWrites()
         let cacheContents = try String(contentsOf: cacheURL, encoding: .utf8)
-        XCTAssertFalse(cacheContents.contains("fresh-phish"), "RDAP cache must not store plaintext domains on disk")
+        XCTAssertFalse(cacheContents.contains("fresh-phish-demo"), "RDAP cache must not store plaintext domains on disk")
 
         // 4. Reloaded checker hits persisted disk cache
         let reloadedChecker = DomainAgeChecker(
@@ -536,20 +572,64 @@ final class PhishingGuardTests: XCTestCase {
             nowProvider: { fixedNow },
             fetcher: { url, _ in recorder.record(url) }
         )
-        let persistedSignal = await reloadedChecker.check(registrableDomain: "fresh-phish.example")
+        let persistedSignal = await reloadedChecker.check(registrableDomain: "fresh-phish-demo.com")
         XCTAssertEqual(recorder.recordedURLs.count, 1)
         XCTAssertEqual(persistedSignal, youngSignal)
 
         // 5. Domain older than 30 days returns nil
         recorder.responseJSON = #"{"events":[{"eventAction":"registration","eventDate":"2020-01-15T08:00:00Z"}]}"#
-        let oldSignal = await checker.check(registrableDomain: "established.example")
+        let oldSignal = await checker.check(registrableDomain: "established-demo.org")
         XCTAssertNil(oldSignal)
         XCTAssertEqual(recorder.recordedURLs.count, 2)
-        XCTAssertEqual(recorder.recordedURLs.last?.absoluteString, "https://rdap.org/domain/established.example")
+        XCTAssertEqual(recorder.recordedURLs.last?.absoluteString, "https://rdap.org/domain/established-demo.org")
 
-        // 6. Rejects paths/queries/IPs — only accepts clean registrable domain
-        XCTAssertNil(DomainAgeChecker.rdapURL(forRegistrableDomain: "example.com/secret?token=1"))
+        // 6. Seen domains (isUnseen: false) are skipped
+        let seenSkip = await checker.check(registrableDomain: "already-seen-demo.org", isUnseen: false)
+        XCTAssertNil(seenSkip)
+        XCTAssertEqual(recorder.recordedURLs.count, 2)
+
+        // 7. Rejects paths/queries/IPs, protected official domains, and private/reserved suffixes
+        XCTAssertNil(DomainAgeChecker.rdapURL(forRegistrableDomain: "demo.com/secret?token=1"))
         XCTAssertNil(DomainAgeChecker.rdapURL(forRegistrableDomain: "203.0.113.10"))
+        for excluded in [
+            "microsoft.com", "mitid.dk", "lvc.dk", "github.com",
+            "host.local", "app.internal", "box.lan", "nas.home", "corp.corp",
+            "wiki.intranet", "home.arpa", "node.ts.net", "box.localdomain",
+            "fresh-phish.example", "bad.invalid", "app.test"
+        ] {
+            XCTAssertNil(DomainAgeChecker.rdapURL(forRegistrableDomain: excluded), "RDAP must exclude \(excluded)")
+            let skipped = await checker.check(registrableDomain: excluded)
+            XCTAssertNil(skipped)
+        }
+        XCTAssertEqual(recorder.recordedURLs.count, 2)
+
+        // 8. Negative-caches non-2xx responses for 24 h
+        let mutableNow = LockedDate(fixedNow)
+        let negChecker = DomainAgeChecker(
+            settings: settings,
+            cacheURL: dir.appendingPathComponent("rdap-neg-cache.json"),
+            nowProvider: { mutableNow.value },
+            fetcher: { url, _ in recorder.record(url) }
+        )
+        recorder.statusCode = 404
+        recorder.responseJSON = "{}"
+        let first404 = await negChecker.check(registrableDomain: "missing-rdap-demo.org")
+        XCTAssertNil(first404)
+        XCTAssertEqual(recorder.recordedURLs.count, 3)
+
+        // 12 hours later -> still negatively cached (no fetch)
+        mutableNow.value = fixedNow.addingTimeInterval(12 * 3600)
+        let second404 = await negChecker.check(registrableDomain: "missing-rdap-demo.org")
+        XCTAssertNil(second404)
+        XCTAssertEqual(recorder.recordedURLs.count, 3)
+
+        // 25 hours later -> cache expired, re-fetches
+        mutableNow.value = fixedNow.addingTimeInterval(25 * 3600)
+        recorder.statusCode = 200
+        recorder.responseJSON = #"{"events":[{"eventAction":"registration","eventDate":"2026-12-10T10:00:00Z"}]}"#
+        let afterExpiry = await negChecker.check(registrableDomain: "missing-rdap-demo.org")
+        XCTAssertEqual(recorder.recordedURLs.count, 4)
+        XCTAssertEqual(afterExpiry?.kind, .newlyRegisteredDomain)
     }
 
     // MARK: - Chooser UI: Danger Mode Double-Press Confirm, Return Disabled, Escape Cancels
@@ -637,7 +717,7 @@ final class PhishingGuardTests: XCTestCase {
         let destinations: [ChooserDestination] = [
             .browser(BrowserProfile(browser: .safari, directory: nil, name: "Safari"))
         ]
-        let url = URL(string: "https://github.com/flexchar")!
+        let url = URL(string: "https://unseen-site.example/article")!
         let infoAssessment = PhishingGuard().evaluate(url: url)
         XCTAssertEqual(infoAssessment.level, .info)
 
@@ -788,6 +868,478 @@ final class PhishingGuardTests: XCTestCase {
         XCTAssertEqual(guardEngine.evaluate(mailto: mailto, isEnabled: false), .clean)
     }
 
+    // MARK: - Review Findings Regression Suite (Bypasses, False Positives, UI, SEB Kort)
+
+    func testSafeLinksInspectionUnwrapsMaliciousAndFlagsUnreadable() {
+        let guardEngine = PhishingGuard()
+
+        let nested = "https://eur01.safelinks.protection.outlook.com/?url="
+            + "https%3A%2F%2Feur02.safelinks.protection.outlook.com%2F%3Furl%3Dhttps%253A%252F%252Fmicros0ft.com%252Flogin"
+
+        let dangerCases = [
+            "https://eur01.safelinks.protection.outlook.com/?url=https%3A%2F%2Fuser%40micros0ft.com%2Flogin",
+            "https://eur01.safelinks.protection.outlook.com/?URL=https%3A%2F%2Fmicros0ft.com%2Flogin",
+            nested,
+            "https://eur01.safelinks.protection.outlook.com/?url=javascript:alert(1)",
+            "https://eur01.safelinks.protection.outlook.com/ap/w-59584e83/?url=https%3A%2F%2Fpaypa1.com%2Flogin&data=y",
+            "https://statics.teams.cdn.office.net/evergreen-assets/safelinks/2/atp-safelinks.html?url=https%3A%2F%2Fuser%40micros0ft.com%2Flogin"
+        ]
+        for raw in dangerCases {
+            let result = guardEngine.evaluate(url: URL(string: raw)!)
+            XCTAssertEqual(result.level, .danger, "Expected danger for Safe Link \(raw), got \(result.signals)")
+        }
+
+        // Unreadable genuine Safe Links wrapper emits warn instead of appearing clean as outlook.com
+        let unreadable = guardEngine.evaluate(url: URL(string: "https://eur01.safelinks.protection.outlook.com/?data=only")!)
+        XCTAssertEqual(unreadable.level, .warn)
+        XCTAssertTrue(unreadable.signals.contains { $0.reason == "Safe Links destination could not be read" })
+    }
+
+    func testIDNDiacriticsConfusablesAndMixedScripts() {
+        let guardEngine = PhishingGuard()
+
+        let dangerCases = [
+            "https://googl\u{00E9}.com/",   // googlé.com
+            "https://g\u{00F3}ogle.com/",   // góogle.com
+            "https://g\u{00ED}thub.com/",   // gíthub.com
+            "https://\u{00E0}pple.com/",    // àpple.com
+            "https://p\u{00E0}ypal.com/",   // pàypal.com
+            "https://m\u{00ED}tid.dk/",     // mítid.dk
+            "https://b\u{00F3}rger.dk/",    // bórger.dk
+            "https://\u{0262}oogle.com/",   // ɢoogle.com
+            "https://git\u{04BB}ub.com/",   // Cyrillic һ
+            "https://micr\u{043E}soft.com/", // Cyrillic о
+            "https://sl\u{0430}ck.com/"     // Mixed Latin + Cyrillic а
+        ]
+        for raw in dangerCases {
+            let result = guardEngine.evaluate(url: URL(string: raw)!)
+            XCTAssertEqual(result.level, .danger, "Expected danger for IDN \(raw), got \(result.signals)")
+        }
+
+        // Legitimate Danish IDN stays info (not danger)
+        let kbh = guardEngine.evaluate(url: URL(string: "https://xn--kbenhavn-54a.dk/")!)
+        XCTAssertEqual(kbh.level, .info, "Expected info for københavn.dk, got \(kbh.signals)")
+    }
+
+    func testHomoglyphBrandInSubdomainsSLDAndHostDomainToken() {
+        let guardEngine = PhishingGuard()
+        for raw in [
+            "https://micros0ft.evil.com/",
+            "https://paypa1.com.evil-site.net/",
+            "https://g00gle.evil-site.net/",
+            "https://micros0ftportal.com/",
+            "https://paypa1center.com/",
+            "https://lvc.dk-mail.com/",
+            "https://office.com-docs.net/"
+        ] {
+            let result = guardEngine.evaluate(url: URL(string: raw)!)
+            XCTAssertEqual(result.level, .danger, "Expected danger for \(raw), got \(result.signals)")
+        }
+    }
+
+    func testMultiTenantPublicHostingAndTrustedTenantBoundaries() {
+        let guardEngine = PhishingGuard()
+
+        // Public hosting roots run subdomain/path brand + lure checks
+        for raw in [
+            "https://microsoft-login.z13.web.core.windows.net/",
+            "https://storage.googleapis.com/paypal-secure/login.html",
+            "https://sites.google.com/view/microsoft-login-verify",
+            "https://danskebank-login.blob.core.windows.net/verify"
+        ] {
+            let result = guardEngine.evaluate(url: URL(string: raw)!)
+            XCTAssertGreaterThanOrEqual(result.level, .warn, "Expected >= warn for \(raw), got \(result.signals)")
+        }
+        XCTAssertEqual(guardEngine.evaluate(url: URL(string: "https://micros0ft.github.io/")!).level, .danger)
+
+        // Common targets on trusted-tenant SaaS hosts are NOT exempt
+        for raw in [
+            "https://mitid.zendesk.com/hc/login",
+            "https://paypal.sharepoint.com/sites/login",
+            "https://nordea-dk.myshopify.com/account/login"
+        ] {
+            let result = guardEngine.evaluate(url: URL(string: raw)!)
+            XCTAssertGreaterThanOrEqual(result.level, .warn, "Expected >= warn for \(raw), got \(result.signals)")
+        }
+
+        // Brand subdomains on shared platforms owned by that brand => warn at most
+        for raw in [
+            "https://microsoft.github.io/",
+            "https://shopify.github.io/",
+            "https://apple.stackexchange.com/"
+        ] {
+            let result = guardEngine.evaluate(url: URL(string: raw)!)
+            XCTAssertLessThanOrEqual(result.level, .warn, "Expected <= warn for \(raw), got \(result.signals)")
+        }
+
+        // Owner personal/client tenants on SaaS hosts => no danger
+        for raw in [
+            "https://joejuice.okta.com/",
+            "https://joejuice.notion.site/",
+            "https://heatharmony.yogo.dk/",
+            "https://lumifone.sentry.io/",
+            "https://heatharmony.pages.dev/",
+            "https://lumifone-staging.vercel.app/"
+        ] {
+            let result = guardEngine.evaluate(url: URL(string: raw)!)
+            XCTAssertLessThan(result.level, .danger, "Expected < danger for owner tenant \(raw), got \(result.signals)")
+        }
+
+        // Enabled exact-host routing rule suppresses brand checks for that host
+        let exactRule = RoutingRule(host: "apple.stackexchange.com", profileID: "safari:safari")
+        let suppressed = guardEngine.evaluate(url: URL(string: "https://apple.stackexchange.com/")!, rules: [exactRule])
+        XCTAssertEqual(suppressed.level, .none, "Exact-host rule should suppress brand checks, got \(suppressed.signals)")
+    }
+
+    func testUserinfoDotPublicSuffixesAndObfuscatedIPs() {
+        let guardEngine = PhishingGuard()
+
+        // Userinfo with a dot -> danger
+        for raw in [
+            "https://microsoft.com@evil-site.dk/login",
+            "https://lvc.dk@evil.example/login"
+        ] {
+            let result = guardEngine.evaluate(url: URL(string: raw)!)
+            XCTAssertEqual(result.level, .danger, raw)
+            XCTAssertTrue(result.signals.contains { $0.kind == .urlUserinfo && $0.severity == .danger }, raw)
+        }
+
+        // Public suffix rule catches lookalikes on ccTLD second-level suffixes
+        for raw in [
+            "https://micros0ft.org.nz/",
+            "https://micros0ft.com.pt/",
+            "https://paypa1.com.ru/"
+        ] {
+            let result = guardEngine.evaluate(url: URL(string: raw)!)
+            XCTAssertEqual(result.level, .danger, "Expected danger for \(raw), got \(result.signals)")
+        }
+        XCTAssertLessThan(guardEngine.evaluate(url: URL(string: "https://www.google.co.uk/")!).level, .danger)
+
+        // Octal, shorthand, and hex IPv4 literals are detected as raw IP hosts
+        for raw in [
+            "http://0177.0.0.1/",
+            "https://198.51.100/",
+            "http://127.1/",
+            "http://0x7f.0.0.1/"
+        ] {
+            let url = URL(string: raw)!
+            XCTAssertTrue(PhishingGuard.isIPAddress(url.host ?? ""), raw)
+            let result = guardEngine.evaluate(url: url)
+            XCTAssertEqual(result.level, .warn, "Expected warn for \(raw), got \(result.signals)")
+            XCTAssertTrue(result.signals.contains { $0.kind == .rawIPHost }, raw)
+        }
+    }
+
+    func testRedirectTargetImpersonationAndOAuthNoiseReduction() throws {
+        let (dir, defaults, suite, _, store) = try makeIsolatedStore(knownDomains: ["slack.com", "slack-redir.net", "twitter.com"])
+        defer {
+            try? FileManager.default.removeItem(at: dir)
+            defaults.removePersistentDomain(forName: suite)
+        }
+        let guardEngine = PhishingGuard()
+
+        // Lookalike redirect target => danger even on Google/Microsoft hosts & OAuth params
+        for raw in [
+            "https://www.google.com/url?q=https://paypa1.com/login",
+            "https://login.microsoftonline.com/common/oauth2/authorize?redirect_uri=https%3A%2F%2Fmicros0ft-login.com",
+            "https://unseen-site.example/go?next=%2F%2Fpaypa1.com%2Flogin",
+            "https://unseen-site.example/go?goto=paypa1.com/login"
+        ] {
+            let result = guardEngine.evaluate(url: URL(string: raw)!, seenStore: store)
+            XCTAssertEqual(result.level, .danger, "Expected danger for redirect \(raw), got \(result.signals)")
+        }
+
+        // Normal OAuth flows, share links, and known slack-redir.net stay clean (no amber)
+        for raw in [
+            "https://accounts.google.com/o/oauth2/v2/auth?redirect_uri=https%3A%2F%2Fapp.example.com%2Fcb",
+            "https://github.com/login/oauth/authorize?redirect_uri=https%3A%2F%2Fapp.example.com%2Fcb",
+            "https://broker.mitid.dk/auth?RelayState=https%3A%2F%2Fbank.example.dk",
+            "https://login.nemlog-in.dk/logout?post_logout_redirect_uri=https%3A%2F%2Fapp.example.dk",
+            "https://slack.com/oauth/v2/authorize?redirect_uri=https%3A%2F%2Fapp.example.com%2Fcb",
+            "https://www.linkedin.com/sharing/share-offsite/?url=https%3A%2F%2Fexample.com%2Fpost",
+            "https://twitter.com/intent/tweet?url=https%3A%2F%2Fexample.com%2Fpost",
+            "https://slack-redir.net/link?url=https%3A%2F%2Fexample.com%2Fdocs"
+        ] {
+            let result = guardEngine.evaluate(url: URL(string: raw)!, seenStore: store)
+            XCTAssertEqual(result.level, .none, "Expected clean for \(raw), got \(result.signals)")
+        }
+    }
+
+    func testFalsePositiveFixesForTLDsSubstringsEditDistancePathsLocalHostsAndLures() throws {
+        let (dir, defaults, suite, _, store) = try makeIsolatedStore(knownDomains: ["trustpilot.com"])
+        defer {
+            try? FileManager.default.removeItem(at: dir)
+            defaults.removePersistentDomain(forName: suite)
+        }
+        let guardEngine = PhishingGuard()
+
+        // Item 11: Same brand on non-risky TLD without homoglyph => warn at most; official siblings clean
+        for raw in [
+            "https://github.blog/",
+            "https://shopify.dev/",
+            "https://apple.news/",
+            "https://apple.co/",
+            "https://www.google.de/",
+            "https://www.google.co.uk/",
+            "https://www.visa.co.uk/",
+            "https://www.microsoft.dk/",
+            "https://www.flysas.dk/",
+            "https://www.eboks.com/",
+            "https://www.nets.dk/",
+            "https://microsoft365.com/",
+            "https://mitid-erhverv.dk/",
+            "https://githubstatus.com/",
+            "https://protonvpn.com/",
+            "https://cloudflareaccess.com/",
+            "https://googletagmanager.com/",
+            "https://googleadservices.com/",
+            "https://withgoogle.com/",
+            "https://google.dev/"
+        ] {
+            let result = guardEngine.evaluate(url: URL(string: raw)!)
+            XCTAssertLessThan(result.level, .danger, "Expected < danger for \(raw), got \(result.signals)")
+        }
+
+        // Item 12: Danish dictionary words and substring-brand severity rules
+        for raw in ["https://sundhedsstyrelsen.dk/", "https://minlaegeapp.dk/"] {
+            let result = guardEngine.evaluate(url: URL(string: raw)!)
+            XCTAssertLessThanOrEqual(result.level, .info, "Expected <= info for \(raw), got \(result.signals)")
+        }
+        XCTAssertEqual(guardEngine.evaluate(url: URL(string: "https://paypalcenter.com/")!).level, .warn)
+        XCTAssertEqual(guardEngine.evaluate(url: URL(string: "https://paypal-secure.com/")!).level, .danger)
+        XCTAssertEqual(guardEngine.evaluate(url: URL(string: "https://paypalcenter.com/login")!).level, .danger)
+        XCTAssertEqual(guardEngine.evaluate(url: URL(string: "https://paypalcenter.xyz/")!).level, .danger)
+
+        // Item 13: Tightened edit distance eliminates false positives while keeping lookalikes danger
+        for raw in [
+            "https://burger.com/",
+            "https://burger.dk/",
+            "https://border.com/",
+            "https://nordex.com/",
+            "https://norden.org/",
+            "https://flysaa.com/",
+            "https://lumiform.com/",
+            "https://photon.com/",
+            "https://paypay.ne.jp/",
+            "https://officer.com/",
+            "https://pcloud.com/",
+            "https://cloud.io/",
+            "https://www.ebooks.com/",
+            "https://linkin.bio/"
+        ] {
+            let result = guardEngine.evaluate(url: URL(string: raw)!)
+            XCTAssertLessThanOrEqual(result.level, .info, "Expected <= info for \(raw), got \(result.signals)")
+        }
+        for raw in [
+            "https://paypa1.com/",
+            "https://g00gle.com/",
+            "https://micros0ft.com/",
+            "https://b0rger.dk/",
+            "https://1vc.dk/",
+            "https://joejucie.com/",
+            "https://danskebnk.dk/"
+        ] {
+            let result = guardEngine.evaluate(url: URL(string: raw)!)
+            XCTAssertEqual(result.level, .danger, "Expected danger for \(raw), got \(result.signals)")
+        }
+
+        // Item 14: Path-only brands <= warn, skipped on seen domains, and skip 4-letter brands (visa, nets)
+        for raw in [
+            "https://trustpilot.com/review/paypal.com",
+            "https://web.archive.org/web/2024/https://github.com/",
+            "https://stackoverflow.com/questions/123/google-login-not-working",
+            "https://notion.so/joejuice/Payroll-process-abc123",
+            "https://theverge.com/2026/1/1/microsoft-account-security-breach",
+            "https://um.dk/en/travel-and-residence/visa",
+            "https://nba.com/nets/"
+        ] {
+            let result = guardEngine.evaluate(url: URL(string: raw)!)
+            XCTAssertLessThanOrEqual(result.level, .warn, "Expected <= warn for \(raw), got \(result.signals)")
+        }
+        // Seen domain skips path-only brand completely
+        XCTAssertEqual(guardEngine.evaluate(url: URL(string: "https://trustpilot.com/review/paypal.com")!, seenStore: store).level, .none)
+        // 4-letter brands visa/nets do not emit brandInOtherDomain in path
+        XCTAssertFalse(guardEngine.evaluate(url: URL(string: "https://um.dk/en/travel-and-residence/visa")!).signals.contains { $0.kind == .brandInOtherDomain })
+        XCTAssertFalse(guardEngine.evaluate(url: URL(string: "https://nba.com/nets/")!).signals.contains { $0.kind == .brandInOtherDomain })
+
+        // Item 16: Local and private hosts return clean
+        for raw in [
+            "http://127.0.0.1:8080/",
+            "http://127.42.0.1/login",
+            "http://0.0.0.0:3000/",
+            "http://10.0.0.5/account",
+            "http://172.16.0.1/",
+            "http://172.31.255.10/",
+            "http://192.168.1.1/login",
+            "http://printer.local/admin",
+            "http://router.lan/",
+            "http://wiki.internal/login",
+            "http://nas.home.arpa/"
+        ] {
+            XCTAssertEqual(guardEngine.evaluate(url: URL(string: raw)!).level, .none, raw)
+        }
+
+        // Item 17: Whole-token lure matching without bare "lon"
+        for raw in [
+            "https://accounting.example.org/",
+            "https://blog.example.org/cybersecurity",
+            "https://api-lon.example.org/"
+        ] {
+            let result = guardEngine.evaluate(url: URL(string: raw)!)
+            XCTAssertFalse(result.signals.contains { $0.kind == .credentialLureOnNewDomain }, "Unexpected lure on \(raw): \(result.signals)")
+        }
+
+        // Added protected domain: sebkort.com + aliases
+        for raw in ["https://sebkort.com/", "https://sebkort.dk/", "https://sebkort.se/", "https://eurocard.dk/"] {
+            XCTAssertEqual(guardEngine.evaluate(url: URL(string: raw)!).level, .none, raw)
+        }
+        for raw in ["https://sebk0rt.dk/", "https://sebkort-login.xyz/", "https://eur0card.dk/"] {
+            XCTAssertEqual(guardEngine.evaluate(url: URL(string: raw)!).level, .danger, raw)
+        }
+    }
+
+    @MainActor
+    func testNonExactHostRulesPauseOnWarnWhileExactHostRulesAutoRouteOnWarn() throws {
+        let (dir, defaults, suite, guardSettings, store) = try makeIsolatedStore()
+        defer {
+            try? FileManager.default.removeItem(at: dir)
+            defaults.removePersistentDomain(forName: suite)
+        }
+        let ruleStore = RoutingRuleStore(defaults: defaults)
+        try ruleStore.save([
+            RoutingRule(host: "exact-warn.example", profileID: "safari:safari"),
+            RoutingRule(host: "broad-warn.example", profileID: "safari:safari", matchKind: .urlDomain)
+        ])
+
+        var opened: [URL] = []
+        var chooserFallbacks: [(URL, [String])] = []
+        let safari = BrowserProfile(browser: .safari, directory: nil, name: "Safari")
+        let app = AppDelegate(
+            ruleStore: ruleStore,
+            guardSettings: guardSettings,
+            seenDomainStore: store,
+            profileProvider: { ([safari], []) },
+            browserOpener: { url, _, done in
+                opened.append(url)
+                done(.success(()))
+            },
+            fallbackObserver: { url, issues in
+                chooserFallbacks.append((url, issues))
+            }
+        )
+
+        // Plain HTTP is .warn -> exact-host rule still auto-routes
+        let exactHTTP = URL(string: "http://exact-warn.example/page")!
+        app.application(NSApplication.shared, open: [exactHTTP])
+        XCTAssertEqual(opened, [exactHTTP])
+        XCTAssertTrue(chooserFallbacks.isEmpty)
+
+        // Plain HTTP is .warn -> urlDomain rule pauses auto-routing
+        let broadHTTP = URL(string: "http://other.example/ref?d=broad-warn.example")!
+        app.application(NSApplication.shared, open: [broadHTTP])
+        XCTAssertEqual(opened, [exactHTTP])
+        XCTAssertEqual(chooserFallbacks.count, 1)
+        XCTAssertEqual(chooserFallbacks[0].0, broadHTTP)
+    }
+
+    @MainActor
+    func testDangerUIRegressionsRepeatClickFailedLaunchSuggestionClampAndSettingsReeval() throws {
+        let destinations: [ChooserDestination] = [
+            .browser(BrowserProfile(browser: .edge, directory: "Default", name: "Personal")),
+            .browser(BrowserProfile(browser: .chrome, directory: "Default", name: "Work"))
+        ]
+        let dangerURL = URL(string: "https://micros0ft-security.com/account/verify?id=abc")!
+        let assessment = PhishingGuard().evaluate(url: dangerURL)
+        XCTAssertEqual(assessment.level, .danger)
+
+        var chosen: [ChooserDestination] = []
+        let controller = ChooserWindowController(
+            url: dangerURL,
+            destinations: destinations,
+            issues: [],
+            suggestedProfileID: "chrome:Default",
+            guardAssessment: assessment,
+            choose: { _, dest in chosen.append(dest) },
+            closed: { _ in }
+        )
+        let window = try XCTUnwrap(controller.window)
+        let chooserView = try XCTUnwrap(window.contentViewController as? ChooserView)
+        window.contentView?.layoutSubtreeIfNeeded()
+        let views = allSubviews(of: try XCTUnwrap(window.contentView))
+        let labels = views.compactMap { $0 as? NSTextField }
+        let confirmLabel = try XCTUnwrap(labels.first { $0.identifier?.rawValue == "header-guard-confirm" })
+
+        // Item 22: No "suggested" badge shown in danger mode
+        XCTAssertNil(labels.first { $0.identifier?.rawValue == "suggested" }, "Suggested badge must not appear in danger mode")
+
+        // Item 20: Key repeat does NOT arm or confirm in danger mode
+        XCTAssertTrue(chooserView.handleKeyDown(keyCode: 18, characters: "1", isARepeat: true))
+        XCTAssertTrue(chosen.isEmpty)
+        XCTAssertTrue(confirmLabel.isHidden)
+
+        // First non-repeat press arms; repeat press does NOT confirm
+        XCTAssertTrue(chooserView.handleKeyDown(keyCode: 18, characters: "1", isARepeat: false))
+        XCTAssertFalse(confirmLabel.isHidden)
+        XCTAssertTrue(chooserView.handleKeyDown(keyCode: 18, characters: "1", isARepeat: true))
+        XCTAssertTrue(chosen.isEmpty, "Key repeat must never confirm danger launch")
+
+        // Item 24: Late RDAP warn signal while already danger preserves armed confirm
+        controller.appendGuardSignals([
+            PhishingSignal(kind: .newlyRegisteredDomain, severity: .warn, reason: "Domain registered 2 days ago")
+        ])
+        XCTAssertFalse(confirmLabel.isHidden, "Late signal on already-danger chooser must preserve armed confirm")
+
+        // Item 21: finishLaunch / present clears armed confirm and hides confirm label
+        controller.finishLaunch()
+        XCTAssertTrue(confirmLabel.isHidden)
+
+        // Item 20: Mouse click arms on first click, opens on second click on same row
+        chooserView.handleRowClick(at: 1)
+        XCTAssertTrue(chosen.isEmpty)
+        XCTAssertFalse(confirmLabel.isHidden)
+        XCTAssertEqual(confirmLabel.stringValue, "click again to open anyway")
+
+        chooserView.handleRowClick(at: 0)
+        XCTAssertTrue(chosen.isEmpty, "Clicking a different row must switch arm target, not open")
+
+        chooserView.handleRowClick(at: 0)
+        XCTAssertEqual(chosen, [destinations[0]])
+        XCTAssertTrue(confirmLabel.isHidden)
+
+        // Item 23: Growing header near bottom of screen clamps frame within visibleFrame
+        let visible = NSRect(x: 0, y: 40, width: 1440, height: 860)
+        let nearBottom = NSRect(x: 100, y: 52, width: 380, height: 220)
+        let grown = ChooserPlacement.resizedFrame(from: nearBottom, to: NSSize(width: 380, height: 280), in: visible)
+        XCTAssertGreaterThanOrEqual(grown.minY, visible.minY + 12)
+        XCTAssertLessThanOrEqual(grown.maxY, visible.maxY - 12)
+
+        // Item 24: Re-evaluating active chooser after disabling phishing guard in Settings clears danger UI
+        let (dir, defaults, suite, guardSettings, store) = try makeIsolatedStore()
+        defer {
+            try? FileManager.default.removeItem(at: dir)
+            defaults.removePersistentDomain(forName: suite)
+        }
+        let ruleStore = RoutingRuleStore(defaults: defaults)
+        let safari = BrowserProfile(browser: .safari, directory: nil, name: "Safari")
+        let app = AppDelegate(
+            ruleStore: ruleStore,
+            guardSettings: guardSettings,
+            seenDomainStore: store,
+            profileProvider: { ([safari], []) },
+            browserOpener: { _, _, done in done(.success(())) }
+        )
+        app.application(NSApplication.shared, open: [dangerURL])
+        let activeChooser = try XCTUnwrap(app.chooserController)
+        let activeViews = allSubviews(of: try XCTUnwrap(activeChooser.window?.contentView))
+        XCTAssertEqual(activeViews.first { $0.identifier?.rawValue == "header-guard-banner" }?.isHidden, false)
+
+        guardSettings.isEnabled = false
+        app.reevaluateActiveChooserAfterSettings()
+        let updatedViews = allSubviews(of: try XCTUnwrap(activeChooser.window?.contentView))
+        XCTAssertEqual(updatedViews.first { $0.identifier?.rawValue == "header-guard-banner" }?.isHidden, true)
+        activeChooser.dismiss()
+    }
+
     // MARK: - Opt-in Offscreen PNG Renderer for Visual Verification
 
     @MainActor
@@ -883,5 +1435,27 @@ final class PhishingGuardTests: XCTestCase {
     @MainActor
     private func allSubviews(of view: NSView) -> [NSView] {
         [view] + view.subviews.flatMap { allSubviews(of: $0) }
+    }
+}
+
+private final class LockedDate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: Date
+
+    init(_ date: Date) {
+        self.storage = date
+    }
+
+    var value: Date {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return storage
+        }
+        set {
+            lock.lock()
+            storage = newValue
+            lock.unlock()
+        }
     }
 }

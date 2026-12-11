@@ -58,13 +58,21 @@ struct HeaderDisplay: Equatable, Sendable {
 }
 
 enum URLDisplayFormatter {
-    private static let twoPartPublicSuffixes: Set<String> = [
-        "ac.uk", "co.id", "co.il", "co.in", "co.jp", "co.ke", "co.kr", "co.nz",
-        "co.th", "co.uk", "co.za", "com.ar", "com.au", "com.bd", "com.br", "com.cn",
-        "com.co", "com.eg", "com.es", "com.hk", "com.mx", "com.my", "com.ng", "com.pe",
-        "com.ph", "com.pk", "com.pl", "com.sa", "com.sg", "com.tr", "com.tw", "com.ua",
-        "com.ve", "com.vn", "gov.uk", "me.uk", "ne.jp", "net.au", "or.jp", "org.au", "org.uk"
+    private static let commonSecondLevelPublicSuffixes: Set<String> = [
+        "co", "com", "net", "org", "gov", "edu", "ac", "ltd", "plc", "or", "ne"
     ]
+    private static let explicitTwoPartPublicSuffixes: Set<String> = [
+        "me.uk"
+    ]
+
+    private static func isTwoPartPublicSuffix(secondLast: String, last: String) -> Bool {
+        if last.count == 2,
+           last.utf8.allSatisfy({ $0 >= 97 && $0 <= 122 }),
+           commonSecondLevelPublicSuffixes.contains(secondLast) {
+            return true
+        }
+        return explicitTwoPartPublicSuffixes.contains("\(secondLast).\(last)")
+    }
 
     static func splitHost(_ host: String, port: Int? = nil) -> HostDisplayParts {
         let portSuffix = port.map { ":\($0)" } ?? ""
@@ -76,8 +84,9 @@ enum URLDisplayFormatter {
         guard labels.count >= 2, !isIPv4(labels) else {
             return HostDisplayParts(prefix: "", registrableDomain: trimmed, suffix: portSuffix)
         }
-        let lastTwo = labels.suffix(2).joined(separator: ".").lowercased()
-        let registrableCount = (labels.count >= 3 && twoPartPublicSuffixes.contains(lastTwo)) ? 3 : 2
+        let secondLast = labels[labels.count - 2].lowercased()
+        let last = labels[labels.count - 1].lowercased()
+        let registrableCount = (labels.count >= 3 && isTwoPartPublicSuffix(secondLast: secondLast, last: last)) ? 3 : 2
         let splitIndex = labels.count - registrableCount
         if splitIndex <= 0 {
             return HostDisplayParts(prefix: "", registrableDomain: trimmed, suffix: portSuffix)

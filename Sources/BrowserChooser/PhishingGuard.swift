@@ -38,22 +38,18 @@ struct PhishingSignal: Equatable, Sendable {
 struct PhishingAssessment: Equatable, Sendable {
     let signals: [PhishingSignal]
     let registrableDomain: String?
-    let evaluatedURL: URL?
 
-    init(signals: [PhishingSignal], registrableDomain: String? = nil, evaluatedURL: URL? = nil) {
+    init(signals: [PhishingSignal], registrableDomain: String? = nil) {
         self.signals = signals.sorted { lhs, rhs in
             if lhs.severity != rhs.severity { return lhs.severity > rhs.severity }
             return lhs.reason < rhs.reason
         }
         self.registrableDomain = registrableDomain
-        self.evaluatedURL = evaluatedURL
     }
 
     var level: PhishingSeverity {
         signals.first?.severity ?? .none
     }
-
-    var isEmpty: Bool { signals.isEmpty }
 
     var hasFirstVisit: Bool {
         signals.contains { $0.kind == .firstVisit }
@@ -89,10 +85,10 @@ struct PhishingAssessment: Equatable, Sendable {
                 combined.append(signal)
             }
         }
-        return PhishingAssessment(signals: combined, registrableDomain: registrableDomain, evaluatedURL: evaluatedURL)
+        return PhishingAssessment(signals: combined, registrableDomain: registrableDomain)
     }
 
-    static let clean = PhishingAssessment(signals: [], registrableDomain: nil, evaluatedURL: nil)
+    static let clean = PhishingAssessment(signals: [], registrableDomain: nil)
 }
 
 // MARK: - Settings
@@ -200,6 +196,7 @@ final class SeenDomainStore: @unchecked Sendable {
     private let settings: PhishingGuardSettings
     private let fileManager: FileManager
     private let lock = NSLock()
+    private let ioQueue = DispatchQueue(label: "dk.lvc.browserchooser.seen-domain-store", qos: .utility)
     private var loaded = false
     private var hashes: Set<String> = []
 
@@ -245,16 +242,12 @@ final class SeenDomainStore: @unchecked Sendable {
         }
         snapshot = hashes.sorted()
         lock.unlock()
-        persist(hashes: snapshot)
+        persistAsync(hashes: snapshot)
         return true
     }
 
-    var count: Int {
-        lock.lock()
-        ensureLoadedLocked()
-        let result = hashes.count
-        lock.unlock()
-        return result
+    func flushPendingWrites() {
+        ioQueue.sync {}
     }
 
     private func ensureLoadedLocked() {
@@ -267,12 +260,14 @@ final class SeenDomainStore: @unchecked Sendable {
         hashes = Set(payload.hashes)
     }
 
-    private func persist(hashes: [String]) {
-        let dir = fileURL.deletingLastPathComponent()
-        try? fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
-        let payload = DiskPayload(version: 1, hashes: hashes)
-        if let data = try? JSONEncoder().encode(payload) {
-            try? data.write(to: fileURL, options: .atomic)
+    private func persistAsync(hashes: [String]) {
+        ioQueue.async { [self] in
+            let dir = fileURL.deletingLastPathComponent()
+            try? fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
+            let payload = DiskPayload(version: 1, hashes: hashes)
+            if let data = try? JSONEncoder().encode(payload) {
+                try? data.write(to: fileURL, options: .atomic)
+            }
         }
     }
 }
@@ -290,6 +285,13 @@ final class DomainAgeChecker: @unchecked Sendable {
     struct CacheEntry: Codable, Equatable, Sendable {
         let registrationTimestamp: Double?
         let checkedAt: Double
+        let isNegative: Bool?
+
+        init(registrationTimestamp: Double?, checkedAt: Double, isNegative: Bool? = nil) {
+            self.registrationTimestamp = registrationTimestamp
+            self.checkedAt = checkedAt
+            self.isNegative = isNegative
+        }
     }
 
     private struct CachePayload: Codable {
@@ -299,7 +301,13 @@ final class DomainAgeChecker: @unchecked Sendable {
 
     static let timeoutSeconds: TimeInterval = 1.5
     static let cacheTTLSeconds: TimeInterval = 7 * 24 * 60 * 60
+    static let negativeCacheTTLSeconds: TimeInterval = 24 * 60 * 60
     static let youngDomainThresholdDays: Int = 30
+
+    private static let excludedRDAPSuffixes: [String] = [
+        ".local", ".internal", ".lan", ".home", ".corp", ".intranet",
+        ".arpa", ".ts.net", ".localdomain", ".example", ".invalid", ".test"
+    ]
 
     private let settings: PhishingGuardSettings
     private let cacheURL: URL
@@ -307,6 +315,7 @@ final class DomainAgeChecker: @unchecked Sendable {
     private let fetcher: Fetcher
     private let nowProvider: @Sendable () -> Date
     private let lock = NSLock()
+    private let ioQueue = DispatchQueue(label: "dk.lvc.browserchooser.rdap-cache", qos: .utility)
     private var loaded = false
     private var cache: [String: CacheEntry] = [:]
 
@@ -353,18 +362,20 @@ final class DomainAgeChecker: @unchecked Sendable {
               !cleaned.contains("#"),
               !cleaned.contains(":"),
               !cleaned.contains("@"),
-              cleaned != "localhost",
               !PhishingGuard.isIPAddress(cleaned),
+              !PhishingGuard.isLocalOrPrivateHost(cleaned),
+              !excludedRDAPSuffixes.contains(where: { cleaned.hasSuffix($0) }),
+              !PhishingGuard.shared.isProtectedOrOfficialDomain(cleaned),
               let validHost = RuleRouting.normalizedHost(cleaned) else {
             return nil
         }
         return URL(string: "https://rdap.org/domain/\(validHost)")
     }
 
-    /// Checks only the registrable domain via RDAP when the online setting is enabled.
-    /// Returns nil when disabled, invalid, older than 30 days, or on timeout/error.
-    func check(registrableDomain: String) async -> PhishingSignal? {
-        guard settings.isEnabled && settings.checkDomainAgeOnline else {
+    /// Checks only an unseen public registrable domain via RDAP when the online setting is enabled.
+    /// Returns nil when disabled, known/seen, protected/private/reserved, older than 30 days, or on timeout/error.
+    func check(registrableDomain: String, isUnseen: Bool = true) async -> PhishingSignal? {
+        guard settings.isEnabled && settings.checkDomainAgeOnline && isUnseen else {
             return nil
         }
         guard let lookupURL = Self.rdapURL(forRegistrableDomain: registrableDomain) else {
@@ -381,18 +392,29 @@ final class DomainAgeChecker: @unchecked Sendable {
         do {
             let response = try await fetcher(lookupURL, Self.timeoutSeconds)
             guard (200...299).contains(response.statusCode) else {
+                let negativeEntry = CacheEntry(
+                    registrationTimestamp: nil,
+                    checkedAt: now.timeIntervalSince1970,
+                    isNegative: true
+                )
+                storeCacheEntry(negativeEntry, for: cacheKey, now: now)
                 return nil
             }
             let registrationDate = Self.parseRegistrationDate(from: response.data)
             let entry = CacheEntry(
                 registrationTimestamp: registrationDate?.timeIntervalSince1970,
-                checkedAt: now.timeIntervalSince1970
+                checkedAt: now.timeIntervalSince1970,
+                isNegative: false
             )
             storeCacheEntry(entry, for: cacheKey, now: now)
             return Self.signal(fromRegistrationTimestamp: entry.registrationTimestamp, now: now)
         } catch {
             return nil
         }
+    }
+
+    func flushPendingWrites() {
+        ioQueue.sync {}
     }
 
     static func parseRegistrationDate(from data: Data) -> Date? {
@@ -441,12 +463,16 @@ final class DomainAgeChecker: @unchecked Sendable {
         return PhishingSignal(kind: .newlyRegisteredDomain, severity: .warn, reason: reason)
     }
 
+    private static func ttl(for entry: CacheEntry) -> TimeInterval {
+        (entry.isNegative == true) ? negativeCacheTTLSeconds : cacheTTLSeconds
+    }
+
     private func cachedEntry(for key: String, now: Date) -> CacheEntry? {
         lock.lock()
         ensureLoadedLocked()
         let entry = cache[key]
         lock.unlock()
-        guard let entry, now.timeIntervalSince1970 - entry.checkedAt < Self.cacheTTLSeconds else {
+        guard let entry, now.timeIntervalSince1970 - entry.checkedAt < Self.ttl(for: entry) else {
             return nil
         }
         return entry
@@ -454,14 +480,14 @@ final class DomainAgeChecker: @unchecked Sendable {
 
     private func storeCacheEntry(_ entry: CacheEntry, for key: String, now: Date) {
         let snapshot: [String: CacheEntry]
+        let nowTimestamp = now.timeIntervalSince1970
         lock.lock()
         ensureLoadedLocked()
-        let cutoff = now.timeIntervalSince1970 - Self.cacheTTLSeconds
-        cache = cache.filter { $0.value.checkedAt >= cutoff }
+        cache = cache.filter { nowTimestamp - $0.value.checkedAt < Self.ttl(for: $0.value) }
         cache[key] = entry
         snapshot = cache
         lock.unlock()
-        persist(entries: snapshot)
+        persistAsync(entries: snapshot)
     }
 
     private func ensureLoadedLocked() {
@@ -474,12 +500,14 @@ final class DomainAgeChecker: @unchecked Sendable {
         cache = payload.entries
     }
 
-    private func persist(entries: [String: CacheEntry]) {
-        let dir = cacheURL.deletingLastPathComponent()
-        try? fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
-        let payload = CachePayload(version: 1, entries: entries)
-        if let data = try? JSONEncoder().encode(payload) {
-            try? data.write(to: cacheURL, options: .atomic)
+    private func persistAsync(entries: [String: CacheEntry]) {
+        ioQueue.async { [self] in
+            let dir = cacheURL.deletingLastPathComponent()
+            try? fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
+            let payload = CachePayload(version: 1, entries: entries)
+            if let data = try? JSONEncoder().encode(payload) {
+                try? data.write(to: cacheURL, options: .atomic)
+            }
         }
     }
 }
@@ -539,8 +567,7 @@ enum PunycodeDecoder {
             if deltaN > Int(UInt32.max - n) { return nil }
             n += UInt32(deltaN)
             i %= outCount
-            guard let scalar = UnicodeScalar(n) else { return nil }
-            _ = scalar
+            guard UnicodeScalar(n) != nil else { return nil }
             output.insert(n, at: i)
             i += 1
         }
@@ -617,7 +644,8 @@ final class PhishingGuard: @unchecked Sendable {
         "proton.me",
         "mastercard.com",
         "visa.com",
-        "nets.eu"
+        "nets.eu",
+        "sebkort.com"
     ]
 
     static let shortenerDomains: Set<String> = [
@@ -633,63 +661,128 @@ final class PhishingGuard: @unchecked Sendable {
     static let credentialLureWords: Set<String> = [
         "login", "signin", "verify", "account", "security", "password",
         "mfa", "2fa", "wallet", "invoice", "payroll", "payslip",
-        "lon", "loenseddel", "faktura", "betaling", "sikkerhed",
+        "loen", "loenseddel", "faktura", "betaling", "sikkerhed",
         "adgangskode", "konto", "løn", "lønseddel"
     ]
 
-    private static let longLureWords: [String] = [
-        "login", "signin", "verify", "account", "security", "password",
-        "wallet", "invoice", "payroll", "payslip", "loenseddel",
-        "faktura", "betaling", "sikkerhed", "adgangskode"
-    ]
-
     private static let microsoftOfficialDomains: Set<String> = [
-        "microsoft.com", "microsoftonline.com", "office.com", "office365.com",
-        "live.com", "live.net", "outlook.com", "sharepoint.com", "onedrive.com",
-        "azure.com", "static.microsoft", "cloud.microsoft", "msftauth.net",
-        "msauth.net", "windows.net", "office.net", "bing.com", "msn.com",
-        "visualstudio.com", "dynamics.com", "powerbi.com", "powerapps.com",
-        "skype.com", "xbox.com", "onmicrosoft.com"
+        "microsoft.com", "microsoft365.com", "microsoft.dk", "microsoftonline.com",
+        "office.com", "office365.com", "live.com", "live.net", "outlook.com",
+        "sharepoint.com", "onedrive.com", "azure.com", "static.microsoft",
+        "cloud.microsoft", "msftauth.net", "msauth.net", "office.net",
+        "bing.com", "msn.com", "visualstudio.com", "dynamics.com",
+        "powerbi.com", "powerapps.com", "skype.com", "xbox.com"
     ]
 
-    // Enterprise multi-tenant hosts where legitimate company/brand names appear as subdomains.
+    // Multi-tenant / public hosting roots that must never be globally allow-listed.
+    private static let publicHostingDomains: Set<String> = [
+        "windows.net",
+        "googleapis.com",
+        "googleusercontent.com",
+        "myshopify.com",
+        "onmicrosoft.com",
+        "github.io"
+    ]
+
+    private static let publicHostingHosts: Set<String> = [
+        "sites.google.com"
+    ]
+
+    // Multi-tenant SaaS hosts where the owner's personal/client brands legitimately appear as tenants.
     private static let trustedTenantDomains: Set<String> = [
         "sharepoint.com",
         "onmicrosoft.com",
         "myshopify.com",
         "atlassian.net",
         "slack.com",
-        "zendesk.com"
+        "zendesk.com",
+        "notion.so",
+        "notion.site",
+        "linear.app",
+        "okta.com",
+        "auth0.com",
+        "figma.com",
+        "hubspot.com",
+        "sentry.io",
+        "vercel.app",
+        "pages.dev",
+        "yogo.dk"
     ]
 
-    // Well-known unrelated domains within edit distance 2 of a short protected brand.
+    // Shared platforms where exact non-lure brand subdomains (e.g. microsoft.github.io, apple.stackexchange.com) are common.
+    private static let sharedSubdomainPlatformDomains: Set<String> = [
+        "github.io",
+        "stackexchange.com",
+        "readthedocs.io",
+        "gitbook.io",
+        "statuspage.io",
+        "netlify.app",
+        "vercel.app",
+        "pages.dev",
+        "medium.com",
+        "substack.com",
+        "wordpress.com",
+        "gitlab.io"
+    ]
+
+    // Well-known unrelated domains within edit distance 1 on the same TLD of a protected brand.
     private static let legitimateNearCollisions: Set<String> = [
-        "gitlab.com",
-        "doodle.com",
         "cloud.com",
-        "coffee.com",
-        "nordic.com",
+        "pcloud.com",
         "apply.com",
-        "maple.com",
-        "ample.com"
+        "ample.com",
+        "burger.dk",
+        "flysaa.com"
     ]
 
     private static let genericShortBrands: Set<String> = [
-        "lvc", "live", "office", "skat"
+        "lvc", "live", "office", "skat", "visa", "nets"
     ]
+
+    // Dictionary-ish Danish words that must require an exact label or hyphen boundary rather than arbitrary substrings.
+    private static let noSubstringBrands: Set<String> = [
+        "borger", "sundhed"
+    ]
+
+    private static let redirectParamNames: Set<String> = [
+        "url", "u", "q", "target", "dest", "destination",
+        "redir", "redirect", "next", "goto", "continue", "r", "link"
+    ]
+
+    private static let oauthRedirectParamNames: Set<String> = [
+        "redirect_uri", "relaystate", "post_logout_redirect_uri"
+    ]
+
+    private static let nonHostFileExtensions: Set<String> = [
+        "html", "htm", "php", "asp", "aspx", "jsp", "pdf", "png", "jpg",
+        "jpeg", "gif", "webp", "svg", "ico", "css", "js", "mjs", "ts",
+        "json", "xml", "txt", "csv", "doc", "docx", "xls", "xlsx", "ppt"
+    ]
+
+    private enum BrandLabelMatchKind {
+        case homoglyph
+        case exact
+        case hyphenJoined
+        case substring
+    }
 
     private struct ProtectedEntry: Sendable {
         let domain: String
         let sld: String
+        let sldNoHyphen: String
         let tld: String
         let sldBytes: [UInt8]
+        let sldChars: [Character]
         let skeleton: String
         let skeletonBytes: [UInt8]
+        let skeletonChars: [Character]
         let skeletonNoHyphen: String
         let skeletonNoHyphenBytes: [UInt8]
+        let skeletonNoHyphenChars: [Character]
         let aliases: [String]
         let aliasSkeletons: [String]
         let allowedDomains: Set<String>
+        let isPersonalOrClient: Bool
         let isGenericShort: Bool
         let allowSubstringMatch: Bool
     }
@@ -703,6 +796,7 @@ final class PhishingGuard: @unchecked Sendable {
         commonDomains: [String] = PhishingGuard.commonTargetDomains,
         profileHints: [ProfileHint] = ProfileHints.defaultHints
     ) {
+        let personalSet = Set(personalDomains.map { $0.lowercased() })
         let combined = personalDomains + commonDomains
         var seenDomains = Set<String>()
         var builtEntries: [ProtectedEntry] = []
@@ -714,6 +808,7 @@ final class PhishingGuard: @unchecked Sendable {
             let parts = domain.split(separator: ".", maxSplits: 1)
             guard parts.count == 2 else { continue }
             let sld = String(parts[0])
+            let sldNoHyphen = sld.replacingOccurrences(of: "-", with: "")
             let tld = String(parts[1])
             let skeleton = Self.confusableSkeleton(sld)
             let noHyphen = skeleton.replacingOccurrences(of: "-", with: "")
@@ -721,21 +816,26 @@ final class PhishingGuard: @unchecked Sendable {
             let aliases = Self.brandAliases(for: domain)
             let aliasSkeletons = aliases.map { Self.confusableSkeleton($0) }
             let isGeneric = Self.genericShortBrands.contains(sld)
-            let allowSubstring = !isGeneric && (sld.count >= 6 || sld == "mitid")
+            let allowSubstring = !isGeneric && !Self.noSubstringBrands.contains(sld) && (sld.count >= 6 || sld == "mitid")
 
             allowedUnion.formUnion(allowed)
             builtEntries.append(ProtectedEntry(
                 domain: domain,
                 sld: sld,
+                sldNoHyphen: sldNoHyphen,
                 tld: tld,
                 sldBytes: Array(sld.utf8),
+                sldChars: Array(sld),
                 skeleton: skeleton,
                 skeletonBytes: Array(skeleton.utf8),
+                skeletonChars: Array(skeleton),
                 skeletonNoHyphen: noHyphen,
                 skeletonNoHyphenBytes: Array(noHyphen.utf8),
+                skeletonNoHyphenChars: Array(noHyphen),
                 aliases: aliases,
                 aliasSkeletons: aliasSkeletons,
                 allowedDomains: allowed,
+                isPersonalOrClient: personalSet.contains(domain),
                 isGenericShort: isGeneric,
                 allowSubstringMatch: allowSubstring
             ))
@@ -754,8 +854,9 @@ final class PhishingGuard: @unchecked Sendable {
         self.hintHostDomains = hintDomains
     }
 
-    func warmUp() {
-        _ = entries.count
+    func isProtectedOrOfficialDomain(_ registrableDomain: String) -> Bool {
+        let normalized = registrableDomain.lowercased()
+        return allAllowedDomains.contains(normalized) || Self.publicHostingDomains.contains(normalized)
     }
 
     // MARK: - Public Evaluation
@@ -764,7 +865,6 @@ final class PhishingGuard: @unchecked Sendable {
         url: URL,
         resolvedDestination: RoutingDestination? = nil,
         rules: [RoutingRule] = [],
-        hasProfileHint: Bool = false,
         seenStore: SeenDomainStore? = nil,
         isEnabled: Bool = true
     ) -> PhishingAssessment {
@@ -772,8 +872,34 @@ final class PhishingGuard: @unchecked Sendable {
         guard !url.isFileURL else { return .clean }
 
         let safeLink = resolvedDestination ?? SafeLinkRouting.destination(for: url)
-        let targetURL = safeLink?.url ?? url
-        let isWrappedSafeLink = safeLink?.isSafeLink ?? false
+        var targetURL: URL = safeLink?.url ?? url
+        var isWrappedSafeLink = safeLink?.isSafeLink ?? false
+
+        if safeLink == nil {
+            switch SafeLinkRouting.inspect(for: url, maxHops: 2) {
+            case .notSafeLink:
+                break
+            case .unwrapped(let inspectedURL):
+                targetURL = inspectedURL
+                isWrappedSafeLink = true
+            case .nonWebScheme(let innerScheme):
+                return PhishingAssessment(signals: [
+                    PhishingSignal(
+                        kind: .spoofedSafeLinkWrapper,
+                        severity: .danger,
+                        reason: "Safe Links target uses non-web scheme (\(innerScheme):)"
+                    )
+                ])
+            case .unreadable:
+                return PhishingAssessment(signals: [
+                    PhishingSignal(
+                        kind: .spoofedSafeLinkWrapper,
+                        severity: .warn,
+                        reason: "Safe Links destination could not be read"
+                    )
+                ])
+            }
+        }
 
         guard let scheme = targetURL.scheme?.lowercased(),
               scheme == "http" || scheme == "https" else {
@@ -789,24 +915,28 @@ final class PhishingGuard: @unchecked Sendable {
                 severity: .danger,
                 reason: "Fake Safe Links wrapper"
             ))
-        } else if isWrappedSafeLink, !isGenuineSafeLinkWrapper(url) {
-            signals.append(PhishingSignal(
-                kind: .spoofedSafeLinkWrapper,
-                severity: .danger,
-                reason: "Unverified Safe Links wrapper"
-            ))
         }
 
         let rawHost = targetURL.host(percentEncoded: false) ?? targetURL.host ?? ""
         let trimmedHost = rawHost.hasSuffix(".") ? String(rawHost.dropLast()) : rawHost
         let lowerHost = trimmedHost.lowercased()
-        // Local dev servers are the user's own, so plain http, ports and IPs there are expected.
-        if ["localhost", "127.0.0.1", "::1", "[::1]"].contains(lowerHost) || lowerHost.hasSuffix(".localhost") || lowerHost.hasSuffix(".test") {
+
+        // Local/private dev servers are the user's own, so plain http, ports and IPs there are expected.
+        if Self.isLocalOrPrivateHost(lowerHost) {
             return .clean
         }
+
         let hostParts = URLDisplayFormatter.splitHost(lowerHost)
         let registrableDomain = hostParts.registrableDomain.lowercased()
         let isIP = Self.isIPAddress(lowerHost)
+        let isPublicHosting = Self.publicHostingDomains.contains(registrableDomain) || Self.publicHostingHosts.contains(lowerHost)
+        let hasExactHostRule = !isIP && rules.contains { $0.enabled && $0.kind == .host && $0.host == lowerHost }
+        let isKnownDomain = !isIP && isDomainKnown(
+            registrableDomain: registrableDomain,
+            isPublicHosting: isPublicHosting,
+            rules: rules,
+            seenStore: seenStore
+        )
 
         // Signal 3a: Raw IP host
         if isIP {
@@ -817,12 +947,16 @@ final class PhishingGuard: @unchecked Sendable {
             ))
         }
 
-        // Signal 3b: user@host userinfo
+        // Signal 3b: user@host userinfo (containing a dot disguises a domain -> danger; otherwise warn)
         if targetURL.user != nil || targetURL.password != nil || url.user != nil || url.password != nil {
+            let userHasDot = (targetURL.user?.contains(".") == true)
+                || (targetURL.password?.contains(".") == true)
+                || (url.user?.contains(".") == true)
+                || (url.password?.contains(".") == true)
             signals.append(PhishingSignal(
                 kind: .urlUserinfo,
-                severity: .warn,
-                reason: "URL contains user@host credentials"
+                severity: userHasDot ? .danger : .warn,
+                reason: userHasDot ? "URL disguises host with user@host" : "URL contains user@host credentials"
             ))
         }
 
@@ -855,7 +989,9 @@ final class PhishingGuard: @unchecked Sendable {
                 lowerHost: lowerHost,
                 hostParts: hostParts,
                 registrableDomain: registrableDomain,
-                pathLower: pathLower
+                pathLower: pathLower,
+                isKnownDomain: isKnownDomain,
+                hasExactHostRule: hasExactHostRule
             )
             signals.append(contentsOf: domainSignals)
         }
@@ -869,26 +1005,20 @@ final class PhishingGuard: @unchecked Sendable {
             ))
         }
 
-        // Signal 4b: Open redirect (query param containing another http(s) URL on non-Microsoft host)
-        if !Self.microsoftOfficialDomains.contains(registrableDomain),
-           hasOpenRedirectQueryParam(in: targetURL, outerRegistrableDomain: registrableDomain) {
-            signals.append(PhishingSignal(
-                kind: .openRedirect,
-                severity: .warn,
-                reason: "Redirects to another URL"
-            ))
+        // Signal 4b: Redirect query targets (impersonation on embedded target + generic open-redirect amber)
+        let redirectSignals = evaluateRedirectTargets(
+            in: targetURL,
+            lowerHost: lowerHost,
+            pathLower: pathLower,
+            outerRegistrableDomain: registrableDomain,
+            isKnownDomain: isKnownDomain
+        )
+        for sig in redirectSignals where !signals.contains(where: { $0.kind == sig.kind && $0.reason == sig.reason }) {
+            signals.append(sig)
         }
 
-        let hasDanger = signals.contains { $0.severity == .danger }
-        let isKnownDomain = !isIP && isDomainKnown(
-            registrableDomain: registrableDomain,
-            rules: rules,
-            hasProfileHint: hasProfileHint && !hasDanger,
-            seenStore: seenStore
-        )
-
-        // Signal 6: Credential-lure words in host or path combined with never-seen domain
-        if !isKnownDomain && !allAllowedDomains.contains(registrableDomain) {
+        // Signal 6: Credential-lure words in host or path combined with unseen domain (or public hosting)
+        if (!isKnownDomain && !allAllowedDomains.contains(registrableDomain)) || isPublicHosting {
             if let matchedLure = firstCredentialLureWord(host: lowerHost, path: pathLower) {
                 signals.append(PhishingSignal(
                     kind: .credentialLureOnNewDomain,
@@ -918,7 +1048,7 @@ final class PhishingGuard: @unchecked Sendable {
         }
 
         let cleanRegistrable = (!isIP && registrableDomain.contains(".")) ? registrableDomain : nil
-        return PhishingAssessment(signals: signals, registrableDomain: cleanRegistrable, evaluatedURL: targetURL)
+        return PhishingAssessment(signals: signals, registrableDomain: cleanRegistrable)
     }
 
     func evaluate(mailto: MailtoLink, isEnabled: Bool = true) -> PhishingAssessment {
@@ -941,13 +1071,15 @@ final class PhishingGuard: @unchecked Sendable {
                 lowerHost: domain,
                 hostParts: parts,
                 registrableDomain: registrable,
-                pathLower: ""
+                pathLower: "",
+                isKnownDomain: allAllowedDomains.contains(registrable),
+                hasExactHostRule: false
             )
             for sig in domainSignals where !signals.contains(where: { $0.kind == sig.kind && $0.reason == sig.reason }) {
                 signals.append(sig)
             }
         }
-        return PhishingAssessment(signals: signals, registrableDomain: nil, evaluatedURL: mailto.originalURL)
+        return PhishingAssessment(signals: signals, registrableDomain: nil)
     }
 
     // MARK: - Signals 1 & 2
@@ -956,7 +1088,9 @@ final class PhishingGuard: @unchecked Sendable {
         lowerHost: String,
         hostParts: HostDisplayParts,
         registrableDomain: String,
-        pathLower: String
+        pathLower: String,
+        isKnownDomain: Bool,
+        hasExactHostRule: Bool
     ) -> [PhishingSignal] {
         var signals: [PhishingSignal] = []
         var flaggedLookalikeBrands = Set<String>()
@@ -977,35 +1111,61 @@ final class PhishingGuard: @unchecked Sendable {
 
         let decodedHost = decodedLabels.joined(separator: ".")
         let hasNonASCII = decodedHost.utf8.contains { $0 >= 128 }
-        let mixedScripts = hasNonASCII && Self.hasMixedScripts(decodedHost)
-        let hasUnicodeConfusable = hasNonASCII && Self.containsUnicodeConfusable(decodedHost)
+        let mixedScripts = hasNonASCII && decodedLabels.contains { Self.hasMixedScripts($0) }
+        let hasUnicodeConfusable = hasNonASCII && decodedLabels.contains { Self.containsUnicodeConfusable($0) }
 
         // Extract SLD and TLD from registrable domain (and decoded registrable domain if IDN)
         let regLabels = registrableDomain.split(separator: ".").map(String.init)
         let rawSLD = regLabels.first ?? registrableDomain
         let tld = regLabels.count >= 2 ? regLabels.dropFirst().joined(separator: ".") : ""
+        let isRiskyTLD = Self.riskyTLDs.contains(tld) || (tld.split(separator: ".").last.map { Self.riskyTLDs.contains(String($0)) } ?? false)
         let decodedSLD = rawSLD.hasPrefix("xn--") ? (PunycodeDecoder.decodeLabel(rawSLD) ?? rawSLD) : rawSLD
+        let decodedSLDNoHyphen = decodedSLD.replacingOccurrences(of: "-", with: "")
         let sldSkeleton = Self.confusableSkeleton(decodedSLD)
         let sldSkeletonNoHyphen = sldSkeleton.replacingOccurrences(of: "-", with: "")
-        let sldBytes = Array(decodedSLD.utf8)
-        let sldSkeletonBytes = Array(sldSkeleton.utf8)
-        let sldSkeletonNoHyphenBytes = Array(sldSkeletonNoHyphen.utf8)
+        let sldIsASCII = decodedSLD.utf8.allSatisfy { $0 < 128 } && sldSkeleton.utf8.allSatisfy { $0 < 128 }
+        let sldBytes = sldIsASCII ? Array(decodedSLD.utf8) : []
+        let sldSkeletonBytes = sldIsASCII ? Array(sldSkeleton.utf8) : []
+        let sldSkeletonNoHyphenBytes = sldIsASCII ? Array(sldSkeletonNoHyphen.utf8) : []
+        let sldChars = sldIsASCII ? [] : Array(decodedSLD)
+        let sldSkeletonChars = sldIsASCII ? [] : Array(sldSkeleton)
+        let sldSkeletonNoHyphenChars = sldIsASCII ? [] : Array(sldSkeletonNoHyphen)
         let sldHyphenTokens = decodedSLD.split(whereSeparator: { $0 == "-" || $0 == "_" }).map(String.init)
+
+        let isPublicHostingDomain = Self.publicHostingDomains.contains(registrableDomain)
+        let isPublicHostingHost = Self.publicHostingHosts.contains(lowerHost)
+        let isPublicHosting = isPublicHostingDomain || isPublicHostingHost
 
         // Check Signal 1: Lookalike of a protected domain
         var matchedIDNBrand: String?
-        if !Self.legitimateNearCollisions.contains(registrableDomain) {
+        if !Self.legitimateNearCollisions.contains(registrableDomain) && !isPublicHostingDomain {
             for entry in entries {
                 if entry.allowedDomains.contains(registrableDomain) { continue }
 
-                // (a) Exact homoglyph skeleton match on SLD (or hyphen-stripped skeleton)
-                if sldSkeleton == entry.skeleton || sldSkeletonNoHyphen == entry.skeletonNoHyphen {
-                    let isHomoglyph = decodedSLD != entry.sld
-                    if isHomoglyph || !entry.isGenericShort || tld == entry.tld || Self.riskyTLDs.contains(tld) {
-                        let reason = (hasPunycode || hasNonASCII)
-                            ? "IDN lookalike of \(entry.domain)"
-                            : "Lookalike of \(entry.domain)"
-                        signals.append(PhishingSignal(kind: .lookalikeDomain, severity: .danger, reason: reason))
+                // (a) Exact or homoglyph skeleton match on SLD (or hyphen-stripped / alias skeleton)
+                let matchedPrimarySkeleton = (sldSkeleton == entry.skeleton || sldSkeletonNoHyphen == entry.skeletonNoHyphen)
+                let matchedAliasIndex = matchedPrimarySkeleton ? nil : entry.aliasSkeletons.firstIndex(of: sldSkeleton)
+                if matchedPrimarySkeleton || matchedAliasIndex != nil {
+                    let isHomoglyph: Bool
+                    if matchedPrimarySkeleton {
+                        isHomoglyph = decodedSLD != entry.sld && decodedSLDNoHyphen != entry.sldNoHyphen
+                    } else if let idx = matchedAliasIndex {
+                        isHomoglyph = decodedSLD != entry.aliases[idx]
+                    } else {
+                        isHomoglyph = false
+                    }
+                    if isHomoglyph || !entry.isGenericShort || tld == entry.tld || isRiskyTLD {
+                        let isSameBrandDifferentNonRiskyTLD = !isHomoglyph && !isRiskyTLD && !hasPunycode && !hasNonASCII
+                        let severity: PhishingSeverity = isSameBrandDifferentNonRiskyTLD ? .warn : .danger
+                        let reason: String
+                        if hasPunycode || hasNonASCII {
+                            reason = "IDN lookalike of \(entry.domain)"
+                        } else if isSameBrandDifferentNonRiskyTLD {
+                            reason = "Different TLD for \(entry.domain)"
+                        } else {
+                            reason = "Lookalike of \(entry.domain)"
+                        }
+                        signals.append(PhishingSignal(kind: .lookalikeDomain, severity: severity, reason: reason))
                         flaggedLookalikeBrands.insert(entry.domain)
                         if hasPunycode || hasNonASCII { matchedIDNBrand = entry.domain }
                         break
@@ -1013,13 +1173,23 @@ final class PhishingGuard: @unchecked Sendable {
                 }
 
                 // (b) Edit distance against protected SLD (both raw and skeleton)
-                if let maxDist = maxEditDistance(for: entry, candidateTLD: tld) {
-                    let rawDist = Self.damerauLevenshtein(sldBytes, entry.sldBytes, maxDistance: maxDist)
-                    let skelDist = Self.damerauLevenshtein(sldSkeletonBytes, entry.skeletonBytes, maxDistance: maxDist)
-                    let noHyphenDist = entry.sld.contains("-")
-                        ? Self.damerauLevenshtein(sldSkeletonNoHyphenBytes, entry.skeletonNoHyphenBytes, maxDistance: maxDist)
-                        : maxDist + 1
-                    let bestDist = min(rawDist, min(skelDist, noHyphenDist))
+                if let maxDist = maxEditDistance(for: entry, candidateTLD: tld, isRiskyTLD: isRiskyTLD) {
+                    let bestDist: Int
+                    if sldIsASCII {
+                        let rawDist = Self.damerauLevenshtein(sldBytes, entry.sldBytes, maxDistance: maxDist)
+                        let skelDist = Self.damerauLevenshtein(sldSkeletonBytes, entry.skeletonBytes, maxDistance: maxDist)
+                        let noHyphenDist = entry.sld.contains("-")
+                            ? Self.damerauLevenshtein(sldSkeletonNoHyphenBytes, entry.skeletonNoHyphenBytes, maxDistance: maxDist)
+                            : maxDist + 1
+                        bestDist = min(rawDist, min(skelDist, noHyphenDist))
+                    } else {
+                        let rawDist = Self.damerauLevenshtein(sldChars, entry.sldChars, maxDistance: maxDist)
+                        let skelDist = Self.damerauLevenshtein(sldSkeletonChars, entry.skeletonChars, maxDistance: maxDist)
+                        let noHyphenDist = entry.sld.contains("-")
+                            ? Self.damerauLevenshtein(sldSkeletonNoHyphenChars, entry.skeletonNoHyphenChars, maxDistance: maxDist)
+                            : maxDist + 1
+                        bestDist = min(rawDist, min(skelDist, noHyphenDist))
+                    }
                     if bestDist > 0 && bestDist <= maxDist {
                         let reason = (hasPunycode || hasNonASCII)
                             ? "IDN lookalike of \(entry.domain)"
@@ -1036,19 +1206,23 @@ final class PhishingGuard: @unchecked Sendable {
                     var matchedTokenLookalike = false
                     for token in sldHyphenTokens {
                         let tokenSkel = Self.confusableSkeleton(token)
-                        let tokenNoHyphen = tokenSkel
                         if token != entry.sld && tokenSkel == entry.skeleton {
                             matchedTokenLookalike = true
                             break
                         }
                         if entry.aliases.indices.contains(where: { idx in
-                            token != entry.aliases[idx] && tokenNoHyphen == entry.aliasSkeletons[idx]
+                            token != entry.aliases[idx] && tokenSkel == entry.aliasSkeletons[idx]
                         }) {
                             matchedTokenLookalike = true
                             break
                         }
                         if entry.sld.count >= 6 && token.count >= 5 && token != entry.sld {
-                            let dist = Self.damerauLevenshtein(Array(tokenSkel.utf8), entry.skeletonBytes, maxDistance: 1)
+                            let dist: Int
+                            if tokenSkel.utf8.allSatisfy({ $0 < 128 }) {
+                                dist = Self.damerauLevenshtein(Array(tokenSkel.utf8), entry.skeletonBytes, maxDistance: 1)
+                            } else {
+                                dist = Self.damerauLevenshtein(Array(tokenSkel), entry.skeletonChars, maxDistance: 1)
+                            }
                             if dist == 1 {
                                 matchedTokenLookalike = true
                                 break
@@ -1068,15 +1242,9 @@ final class PhishingGuard: @unchecked Sendable {
             }
         }
 
-        // Punycode / mixed scripts / confusable non-ASCII host even if not close to a specific brand
+        // Mixed scripts / confusable non-ASCII / punycode checked in severity order per label
         if matchedIDNBrand == nil {
-            if hasPunycode {
-                signals.append(PhishingSignal(
-                    kind: .lookalikeDomain,
-                    severity: .info,
-                    reason: "International (IDN) domain"
-                ))
-            } else if mixedScripts {
+            if mixedScripts {
                 signals.append(PhishingSignal(
                     kind: .lookalikeDomain,
                     severity: .danger,
@@ -1088,62 +1256,93 @@ final class PhishingGuard: @unchecked Sendable {
                     severity: .danger,
                     reason: "Confusable characters in domain"
                 ))
+            } else if hasPunycode {
+                signals.append(PhishingSignal(
+                    kind: .lookalikeDomain,
+                    severity: .info,
+                    reason: "International (IDN) domain"
+                ))
             }
         }
 
-        // Signal 2: Brand name inside a different domain
-        let isPublicUserHosting = registrableDomain == "github.io"
-        if !allAllowedDomains.contains(registrableDomain) || isPublicUserHosting {
+        // Signal 2: Brand name inside a different domain (suppressed by an enabled exact-host routing rule)
+        let isTrustedTenant = Self.trustedTenantDomains.contains(registrableDomain)
+        let isSharedSubdomainPlatform = Self.sharedSubdomainPlatformDomains.contains(registrableDomain)
+        if !hasExactHostRule && (!allAllowedDomains.contains(registrableDomain) || isPublicHosting || isTrustedTenant) {
             let subdomainText = hostParts.prefix.hasSuffix(".")
                 ? String(hostParts.prefix.dropLast()).lowercased()
                 : hostParts.prefix.lowercased()
-            let subdomainLabels = subdomainText.isEmpty ? [] : subdomainText.split(separator: ".").map(String.init)
-            let isTrustedTenant = Self.trustedTenantDomains.contains(registrableDomain)
+            let subdomainCount = subdomainText.isEmpty ? 0 : subdomainText.split(separator: ".").count
+            let decodedSubdomainLabels = subdomainCount > 0 ? Array(decodedLabels.prefix(subdomainCount)) : []
             let pathSegments = pathLower.split(separator: "/").map(String.init)
             let hasLureInURL = firstCredentialLureWord(host: lowerHost, path: pathLower) != nil
             let pathTokens = Self.tokenizeASCII(pathLower)
 
             for entry in entries {
                 if flaggedLookalikeBrands.contains(entry.domain) { continue }
-                if entry.allowedDomains.contains(registrableDomain) { continue }
+                if !isPublicHostingHost && entry.allowedDomains.contains(registrableDomain) { continue }
 
-                var matchedBrand = false
+                var matchSeverity: PhishingSeverity?
 
-                // 2a. Full protected domain in subdomain or path (e.g. microsoft.com.secure-login.xyz, evil.com/lvc.dk)
-                if !subdomainText.isEmpty && containsDomainToken(entry.domain, in: subdomainText) {
-                    matchedBrand = true
-                } else if !isPublicUserHosting && !pathLower.isEmpty && containsDomainToken(entry.domain, in: pathLower) {
-                    matchedBrand = true
+                // 2a. Full protected domain in host (e.g. microsoft.com.secure-login.xyz, lvc.dk-mail.com, office.com-docs.net)
+                if !isPublicHostingHost && (containsDomainToken(entry.domain, in: lowerHost) || (hasNonASCII && containsDomainToken(entry.domain, in: decodedHost))) {
+                    matchSeverity = .danger
                 }
 
-                // 2b. Brand label in subdomain (skip legitimate single-tenant enterprise SaaS like joejuice.sharepoint.com)
-                if !matchedBrand && !subdomainLabels.isEmpty && !isTrustedTenant {
-                    if matchesBrandInLabels(entry: entry, labels: subdomainLabels, hasLure: hasLureInURL) {
-                        matchedBrand = true
+                // 2b. Brand label in subdomain (trusted tenant hosts exempt only the owner's personal/client brands)
+                if matchSeverity == nil && !decodedSubdomainLabels.isEmpty {
+                    if let subMatch = matchesBrandInLabels(entry: entry, labels: decodedSubdomainLabels, hasLure: hasLureInURL) {
+                        let skipAsOwnerTenant = isTrustedTenant && entry.isPersonalOrClient && subMatch != .homoglyph
+                        if !skipAsOwnerTenant {
+                            switch subMatch {
+                            case .homoglyph:
+                                matchSeverity = .danger
+                            case .exact:
+                                if isSharedSubdomainPlatform && !hasLureInURL && !isRiskyTLD {
+                                    matchSeverity = .warn
+                                } else {
+                                    matchSeverity = .danger
+                                }
+                            case .hyphenJoined:
+                                matchSeverity = .danger
+                            case .substring:
+                                matchSeverity = (!isKnownDomain && (hasLureInURL || isRiskyTLD)) ? .danger : .warn
+                            }
+                        }
                     }
                 }
 
-                // 2c. Brand label inside a different registrable domain's SLD (e.g. login-microsoftonline.support)
-                if !matchedBrand && !isTrustedTenant && !isPublicUserHosting {
-                    if matchesBrandInLabels(entry: entry, labels: [decodedSLD], hasLure: hasLureInURL) {
-                        matchedBrand = true
+                // 2c. Brand label inside a different registrable domain's SLD (e.g. login-microsoftonline.support, micros0ftportal.com)
+                if matchSeverity == nil && !isTrustedTenant && !isPublicHosting {
+                    if let sldMatch = matchesBrandInLabels(entry: entry, labels: [decodedSLD], hasLure: hasLureInURL) {
+                        switch sldMatch {
+                        case .homoglyph:
+                            matchSeverity = .danger
+                        case .hyphenJoined, .exact:
+                            matchSeverity = !isKnownDomain ? .danger : .warn
+                        case .substring:
+                            matchSeverity = (!isKnownDomain && (hasLureInURL || isRiskyTLD)) ? .danger : .warn
+                        }
                     }
                 }
 
-                // 2d. Brand label in path on an unrelated domain
-                var matchedOnlyInPath = false
-                if !matchedBrand && !pathSegments.isEmpty && !isTrustedTenant && !isPublicUserHosting {
-                    if matchesBrandInPath(entry: entry, pathSegments: pathSegments, pathTokens: pathTokens, hasLure: hasLureInURL) {
-                        matchedBrand = true
-                        matchedOnlyInPath = true
+                // 2d. Path-only brand match (warn at most; skipped on known domains except public hosting roots)
+                if matchSeverity == nil && !pathLower.isEmpty && (!isKnownDomain || isPublicHosting) {
+                    let skipOwnerPathOnTenant = isTrustedTenant && entry.isPersonalOrClient
+                    if !skipOwnerPathOnTenant {
+                        if containsDomainToken(entry.domain, in: pathLower) {
+                            matchSeverity = .warn
+                        } else if !pathSegments.isEmpty,
+                                  matchesBrandInPath(entry: entry, pathSegments: pathSegments, pathTokens: pathTokens, hasLure: hasLureInURL) {
+                            matchSeverity = .warn
+                        }
                     }
                 }
 
-                if matchedBrand {
-                    // A brand in the path alone is common on blogs and docs; only the host form is danger.
+                if let severity = matchSeverity {
                     signals.append(PhishingSignal(
                         kind: .brandInOtherDomain,
-                        severity: matchedOnlyInPath && !hasLureInURL ? .warn : .danger,
+                        severity: severity,
                         reason: "\(entry.domain) name inside \(registrableDomain)"
                     ))
                     break
@@ -1154,67 +1353,126 @@ final class PhishingGuard: @unchecked Sendable {
         return signals
     }
 
-    private func maxEditDistance(for entry: ProtectedEntry, candidateTLD: String) -> Int? {
+    private func maxEditDistance(for entry: ProtectedEntry, candidateTLD: String, isRiskyTLD: Bool) -> Int? {
+        guard !entry.isGenericShort else { return nil }
         let length = entry.sld.count
-        // Short names collide with real words (noodle/google), so allow 2 edits only on long names; homoglyph skeletons still catch micros0ft.
-        if length >= 8 { return 2 }
-        if length >= 6 { return 1 }
-        if length == 5 { return candidateTLD == entry.tld ? 1 : nil }
+        // Distance 2 only on long names (>= 9); 5-7 letter brands require the same TLD (or a risky TLD) for distance 1.
+        if length >= 9 { return 2 }
+        if length == 8 { return 1 }
+        if length >= 5 { return (candidateTLD == entry.tld || isRiskyTLD) ? 1 : nil }
         return nil
     }
 
     private func containsDomainToken(_ domain: String, in text: String) -> Bool {
-        guard let range = text.range(of: domain) else { return false }
-        let beforeOK: Bool
-        if range.lowerBound == text.startIndex {
-            beforeOK = true
-        } else {
-            let ch = text[text.index(before: range.lowerBound)]
-            beforeOK = !ch.isLetter && !ch.isNumber
-        }
-        let afterOK: Bool
-        if range.upperBound == text.endIndex {
-            afterOK = true
-        } else {
-            let ch = text[range.upperBound]
-            afterOK = !ch.isLetter && !ch.isNumber
-        }
-        return beforeOK && afterOK
-    }
-
-    private func matchesBrandInLabels(entry: ProtectedEntry, labels: [String], hasLure: Bool) -> Bool {
-        for label in labels {
-            let parts = label.split(whereSeparator: { $0 == "-" || $0 == "_" }).map(String.init)
-            if entry.isGenericShort {
-                // Require lure word alongside generic short brands like office/live/skat/lvc
-                if hasLure && (label == entry.sld || parts.contains(entry.sld) || entry.aliases.contains(where: { label.contains($0) })) {
-                    return true
-                }
-                if entry.aliases.contains(where: { alias in label == alias || parts.contains(alias) }) {
-                    return true
-                }
-                continue
+        var searchStart = text.startIndex
+        while searchStart < text.endIndex,
+              let range = text.range(of: domain, range: searchStart..<text.endIndex) {
+            let beforeOK: Bool
+            if range.lowerBound == text.startIndex {
+                beforeOK = true
+            } else {
+                let ch = text[text.index(before: range.lowerBound)]
+                beforeOK = !ch.isLetter && !ch.isNumber
             }
-
-            if label == entry.sld || parts.contains(entry.sld) {
+            let afterOK: Bool
+            if range.upperBound == text.endIndex {
+                afterOK = true
+            } else {
+                let ch = text[range.upperBound]
+                afterOK = !ch.isLetter && !ch.isNumber
+            }
+            if beforeOK && afterOK {
                 return true
             }
-            for alias in entry.aliases {
-                if label == alias || parts.contains(alias) || (alias.count >= 6 && label.contains(alias)) {
-                    return true
-                }
-            }
-            if entry.allowSubstringMatch && label.contains(entry.sld) {
-                return true
-            }
-            if entry.sld.contains("-") {
-                let noHyphen = entry.sld.replacingOccurrences(of: "-", with: "")
-                if label == noHyphen || parts.contains(noHyphen) || (noHyphen.count >= 6 && label.contains(noHyphen)) {
-                    return true
-                }
-            }
+            searchStart = range.upperBound
         }
         return false
+    }
+
+    private func matchesBrandInLabels(entry: ProtectedEntry, labels: [String], hasLure: Bool) -> BrandLabelMatchKind? {
+        var bestMatch: BrandLabelMatchKind?
+        for label in labels {
+            guard let match = matchBrandInLabel(entry: entry, label: label, hasLure: hasLure) else { continue }
+            if match == .homoglyph { return .homoglyph }
+            if bestMatch == nil {
+                bestMatch = match
+            } else if match == .exact || match == .hyphenJoined, bestMatch == .substring {
+                bestMatch = match
+            }
+        }
+        return bestMatch
+    }
+
+    private func matchBrandInLabel(entry: ProtectedEntry, label: String, hasLure: Bool) -> BrandLabelMatchKind? {
+        let labelSkel = Self.confusableSkeleton(label)
+        let rawParts = label.split(whereSeparator: { $0 == "-" || $0 == "_" }).map(String.init)
+        let skelParts = labelSkel.split(whereSeparator: { $0 == "-" || $0 == "_" }).map(String.init)
+
+        if entry.isGenericShort {
+            if hasLure {
+                if label == entry.sld { return .exact }
+                if rawParts.contains(entry.sld) { return .hyphenJoined }
+                if labelSkel == entry.skeleton || skelParts.contains(entry.skeleton) { return .homoglyph }
+                if entry.aliases.contains(where: { label.contains($0) }) { return .substring }
+            }
+            if entry.aliases.contains(where: { label == $0 }) { return .exact }
+            if entry.aliases.contains(where: { rawParts.contains($0) }) { return .hyphenJoined }
+            return nil
+        }
+
+        // Exact raw match
+        if label == entry.sld || entry.aliases.contains(label) || (entry.sld.contains("-") && label == entry.sldNoHyphen) {
+            return .exact
+        }
+
+        // Exact homoglyph match on whole label
+        if labelSkel == entry.skeleton
+            || entry.aliasSkeletons.contains(labelSkel)
+            || (entry.sld.contains("-") && labelSkel == entry.skeletonNoHyphen) {
+            return .homoglyph
+        }
+
+        // Hyphen/underscore-joined token match
+        if rawParts.count >= 2 {
+            if rawParts.contains(entry.sld)
+                || entry.aliases.contains(where: { rawParts.contains($0) })
+                || (entry.sld.contains("-") && rawParts.contains(entry.sldNoHyphen)) {
+                return .hyphenJoined
+            }
+            if skelParts.contains(entry.skeleton)
+                || entry.aliasSkeletons.contains(where: { skelParts.contains($0) })
+                || (entry.sld.contains("-") && skelParts.contains(entry.skeletonNoHyphen)) {
+                return .homoglyph
+            }
+        }
+
+        // Substring match inside a non-hyphenated label
+        if entry.allowSubstringMatch {
+            if label.contains(entry.sld)
+                || entry.aliases.contains(where: { $0.count >= 6 && label.contains($0) })
+                || (entry.sld.contains("-") && entry.sldNoHyphen.count >= 6 && label.contains(entry.sldNoHyphen)) {
+                return .substring
+            }
+
+            // Avoid matching ASCII 'l' inside unrelated words like "allcloud" against i->l brands like "icloud".
+            let safeForSkeletonSubstring: Bool
+            if entry.skeleton.hasPrefix("l") && entry.sld.hasPrefix("i") {
+                let hasDigitOrNonASCII = label.utf8.contains { ($0 >= 48 && $0 <= 57) || $0 >= 128 }
+                safeForSkeletonSubstring = labelSkel.hasPrefix(entry.skeleton) || hasDigitOrNonASCII
+            } else {
+                safeForSkeletonSubstring = true
+            }
+
+            if safeForSkeletonSubstring {
+                if labelSkel.contains(entry.skeleton)
+                    || entry.aliasSkeletons.contains(where: { $0.count >= 6 && labelSkel.contains($0) })
+                    || (entry.sld.contains("-") && entry.skeletonNoHyphen.count >= 6 && labelSkel.contains(entry.skeletonNoHyphen)) {
+                    return .homoglyph
+                }
+            }
+        }
+
+        return nil
     }
 
     private func matchesBrandInPath(
@@ -1223,17 +1481,19 @@ final class PhishingGuard: @unchecked Sendable {
         pathTokens: [String],
         hasLure: Bool
     ) -> Bool {
+        // Skip 4-letter and shorter brands (visa, nets, live, skat, lvc) in path-only checks.
+        if entry.sld.count <= 4 {
+            return false
+        }
         if entry.isGenericShort {
             guard hasLure else { return false }
             return pathSegments.contains(entry.sld) || entry.aliases.contains(where: { pathSegments.contains($0) })
         }
-        // Exact path segment match (e.g. /paypal/login, /mitid, /joejuice)
         for segment in pathSegments {
             if segment == entry.sld || entry.aliases.contains(segment) {
                 return true
             }
         }
-        // Hyphenated brand token in path when paired with a credential-lure word (e.g. /microsoft-login)
         if hasLure {
             for token in pathTokens {
                 if token == entry.sld || entry.aliases.contains(token) {
@@ -1246,25 +1506,8 @@ final class PhishingGuard: @unchecked Sendable {
 
     // MARK: - Safe Link Wrapper Check
 
-    private func isGenuineSafeLinkWrapper(_ url: URL) -> Bool {
-        guard url.scheme?.lowercased() == "https",
-              url.user == nil, url.password == nil,
-              url.port == nil || url.port == 443,
-              let host = url.host?.lowercased() else {
-            return false
-        }
-        if host == "safelinks.protection.outlook.com" || host.hasSuffix(".safelinks.protection.outlook.com") {
-            return true
-        }
-        if host == "statics.teams.cdn.office.net" || host.hasSuffix(".static.microsoft") {
-            let path = url.path.lowercased()
-            return path.contains("/safelinks/") && path.contains("atp-safelinks.html")
-        }
-        return false
-    }
-
     private func isSpoofedSafeLinkWrapper(url: URL, lowercasedHost: String) -> Bool {
-        if isGenuineSafeLinkWrapper(url) { return false }
+        if SafeLinkRouting.isGenuineSafeLinkWrapper(url) { return false }
         if lowercasedHost.contains("safelinks") {
             return true
         }
@@ -1275,40 +1518,140 @@ final class PhishingGuard: @unchecked Sendable {
         return false
     }
 
-    // MARK: - Open Redirect Detection
+    // MARK: - Open Redirect & Embedded Target Detection
 
-    private func hasOpenRedirectQueryParam(in url: URL, outerRegistrableDomain: String) -> Bool {
-        guard let query = url.query, !query.isEmpty else { return false }
-        // Fast check before URLComponents allocation
+    private func evaluateRedirectTargets(
+        in url: URL,
+        lowerHost: String,
+        pathLower: String,
+        outerRegistrableDomain: String,
+        isKnownDomain: Bool
+    ) -> [PhishingSignal] {
+        guard let query = url.query, !query.isEmpty else { return [] }
+
+        // Fast scan before URLComponents allocation: only parse if a redirect/OAuth param or URL value is present.
         let loweredQuery = query.lowercased()
-        guard loweredQuery.contains("http") else { return false }
-        guard let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems else { return false }
+        let hasRelevantParam = loweredQuery.split(separator: "&").contains { pair in
+            guard let eq = pair.firstIndex(of: "=") else { return false }
+            let key = String(pair[..<eq])
+            return Self.redirectParamNames.contains(key) || Self.oauthRedirectParamNames.contains(key)
+        }
+        guard hasRelevantParam else { return [] }
+
+        guard let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems else { return [] }
+
+        let isShareLink = Self.isShareIntentURL(registrableDomain: outerRegistrableDomain, pathLower: pathLower)
+        let isKnownRedirector = (lowerHost == "google.com" || lowerHost == "www.google.com") && pathLower == "/url"
+        let allowGenericAmber = !Self.microsoftOfficialDomains.contains(outerRegistrableDomain)
+            && !isShareLink
+            && (!isKnownDomain || isKnownRedirector)
+
+        var signals: [PhishingSignal] = []
+        var emittedGenericAmber = false
+
         for item in items {
-            guard let value = item.value, !value.isEmpty else { continue }
-            if let embedded = extractHTTPURL(from: value) {
-                let embeddedHost = embedded.host?.lowercased() ?? ""
-                let embeddedReg = URLDisplayFormatter.splitHost(embeddedHost).registrableDomain.lowercased()
-                if !embeddedReg.isEmpty && embeddedReg != outerRegistrableDomain {
-                    return true
+            guard let rawValue = item.value, !rawValue.isEmpty else { continue }
+            let paramName = item.name.lowercased()
+            let isOAuthParam = Self.oauthRedirectParamNames.contains(paramName)
+            let isRedirectParam = Self.redirectParamNames.contains(paramName)
+            guard isOAuthParam || isRedirectParam else { continue }
+
+            guard let embedded = extractRedirectTarget(from: rawValue) else { continue }
+            let embeddedHost = embedded.host
+            let embeddedParts = URLDisplayFormatter.splitHost(embeddedHost)
+            let embeddedReg = embeddedParts.registrableDomain.lowercased()
+            guard !embeddedReg.isEmpty && embeddedReg != outerRegistrableDomain else { continue }
+
+            // Always run impersonation check on the embedded target (even on Microsoft/Google hosts and OAuth params).
+            if !Self.isIPAddress(embeddedHost) && !Self.isLocalOrPrivateHost(embeddedHost) {
+                let targetSignals = evaluateDomainImpersonation(
+                    lowerHost: embeddedHost,
+                    hostParts: embeddedParts,
+                    registrableDomain: embeddedReg,
+                    pathLower: embedded.pathLower,
+                    isKnownDomain: false,
+                    hasExactHostRule: false
+                )
+                for sig in targetSignals where sig.severity == .danger {
+                    signals.append(sig)
                 }
             }
+
+            // Generic open-redirect amber applies only to non-OAuth redirect params on unseen domains or known redirectors.
+            if !emittedGenericAmber && isRedirectParam && !isOAuthParam && allowGenericAmber {
+                emittedGenericAmber = true
+                signals.append(PhishingSignal(
+                    kind: .openRedirect,
+                    severity: .warn,
+                    reason: "Redirects to another URL"
+                ))
+            }
+        }
+
+        return signals
+    }
+
+    private static func isShareIntentURL(registrableDomain: String, pathLower: String) -> Bool {
+        if registrableDomain == "linkedin.com" && (pathLower.contains("/sharing/share-offsite") || pathLower.contains("/sharearticle")) {
+            return true
+        }
+        if (registrableDomain == "twitter.com" || registrableDomain == "x.com") && pathLower.contains("/intent/") {
+            return true
         }
         return false
     }
 
-    private func extractHTTPURL(from rawValue: String) -> URL? {
+    private func extractRedirectTarget(from rawValue: String) -> (host: String, pathLower: String)? {
+        var candidates: [String] = []
         let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        let lower = trimmed.lowercased()
-        if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
-            if let url = URL(string: trimmed), let host = url.host, !host.isEmpty {
-                return url
+        guard !trimmed.isEmpty else { return nil }
+        candidates.append(trimmed)
+        if trimmed.contains("%"), let decoded = trimmed.removingPercentEncoding, decoded != trimmed {
+            candidates.append(decoded.trimmingCharacters(in: .whitespacesAndNewlines))
+            if decoded.contains("%"), let decodedTwice = decoded.removingPercentEncoding, decodedTwice != decoded {
+                candidates.append(decodedTwice.trimmingCharacters(in: .whitespacesAndNewlines))
             }
         }
-        if trimmed.contains("%"), let decoded = trimmed.removingPercentEncoding, decoded != trimmed {
-            let decLower = decoded.lowercased()
-            if decLower.hasPrefix("http://") || decLower.hasPrefix("https://"),
-               let url = URL(string: decoded), let host = url.host, !host.isEmpty {
-                return url
+
+        for candidate in candidates where !candidate.isEmpty {
+            let lower = candidate.lowercased()
+            if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
+                if let url = URL(string: candidate),
+                   let host = url.host(percentEncoded: false) ?? url.host,
+                   !host.isEmpty {
+                    let cleanHost = host.hasSuffix(".") ? String(host.dropLast()) : host
+                    return (cleanHost.lowercased(), url.path(percentEncoded: false).lowercased())
+                }
+            } else if candidate.hasPrefix("//") && !candidate.hasPrefix("///") {
+                if let url = URL(string: "https:" + candidate),
+                   let host = url.host(percentEncoded: false) ?? url.host,
+                   !host.isEmpty {
+                    let cleanHost = host.hasSuffix(".") ? String(host.dropLast()) : host
+                    return (cleanHost.lowercased(), url.path(percentEncoded: false).lowercased())
+                }
+            } else if !candidate.contains("://")
+                        && !candidate.hasPrefix("/")
+                        && !candidate.hasPrefix(".")
+                        && candidate.rangeOfCharacter(from: .whitespacesAndNewlines) == nil {
+                // Bare host.tld (optionally followed by /path, ?query, #fragment)
+                let hostEnd = candidate.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? candidate.endIndex
+                let hostPart = String(candidate[..<hostEnd])
+                guard hostPart.contains("."), !hostPart.contains("@") else { continue }
+                let labels = hostPart.split(separator: ".", omittingEmptySubsequences: false)
+                guard labels.count >= 2,
+                      let last = labels.last,
+                      last.count >= 2, last.count <= 24,
+                      last.utf8.allSatisfy({ ($0 >= 65 && $0 <= 90) || ($0 >= 97 && $0 <= 122) }),
+                      !Self.nonHostFileExtensions.contains(last.lowercased()),
+                      labels.allSatisfy({ !$0.isEmpty && $0.first != "-" && $0.last != "-" }) else {
+                    continue
+                }
+                if let url = URL(string: "https://" + candidate),
+                   let host = url.host(percentEncoded: false) ?? url.host,
+                   !host.isEmpty {
+                    let cleanHost = host.hasSuffix(".") ? String(host.dropLast()) : host
+                    return (cleanHost.lowercased(), url.path(percentEncoded: false).lowercased())
+                }
             }
         }
         return nil
@@ -1318,11 +1661,13 @@ final class PhishingGuard: @unchecked Sendable {
 
     private func isDomainKnown(
         registrableDomain: String,
+        isPublicHosting: Bool,
         rules: [RoutingRule],
-        hasProfileHint: Bool,
         seenStore: SeenDomainStore?
     ) -> Bool {
-        if hasProfileHint { return true }
+        if !isPublicHosting && allAllowedDomains.contains(registrableDomain) {
+            return true
+        }
         if hintHostDomains.contains(registrableDomain) { return true }
         for rule in rules where rule.enabled {
             if rule.kind == .host || rule.kind == .urlDomain {
@@ -1341,62 +1686,79 @@ final class PhishingGuard: @unchecked Sendable {
     // MARK: - Credential Lure Detection
 
     private func firstCredentialLureWord(host: String, path: String) -> String? {
-        let hostTokens = Self.tokenizeASCII(host)
-        for token in hostTokens {
-            if let match = matchLureToken(token) { return match }
+        for token in Self.tokenizeASCII(host) {
+            if Self.credentialLureWords.contains(token) { return token }
         }
         if !path.isEmpty {
-            let pathTokens = Self.tokenizeASCII(path)
-            for token in pathTokens {
-                if let match = matchLureToken(token) { return match }
+            for token in Self.tokenizeASCII(path) {
+                if Self.credentialLureWords.contains(token) { return token }
             }
         }
         return nil
     }
 
-    private func matchLureToken(_ token: String) -> String? {
-        guard token.count >= 3 else { return nil }
-        if Self.credentialLureWords.contains(token) {
-            return token
+    // MARK: - Static Helpers (Local/Private, IP, Skeleton, Edit Distance)
+
+    static func isLocalOrPrivateHost(_ lowerHost: String) -> Bool {
+        guard !lowerHost.isEmpty else { return false }
+        if lowerHost == "localhost" || lowerHost == "0.0.0.0" || lowerHost == "::1" || lowerHost == "[::1]" {
+            return true
         }
-        if token.count >= 6 {
-            for lure in Self.longLureWords where token.count > lure.count {
-                if token.hasPrefix(lure) || token.hasSuffix(lure) {
-                    return lure
-                }
-            }
+        if lowerHost.hasSuffix(".localhost")
+            || lowerHost.hasSuffix(".test")
+            || lowerHost.hasSuffix(".local")
+            || lowerHost.hasSuffix(".lan")
+            || lowerHost.hasSuffix(".internal")
+            || lowerHost.hasSuffix(".home.arpa") {
+            return true
         }
-        return nil
+        if let octets = parseStandardDecimalIPv4(lowerHost) {
+            if octets.0 == 127 || octets.0 == 10 { return true }
+            if octets.0 == 172 && (16...31).contains(octets.1) { return true }
+            if octets.0 == 192 && octets.1 == 168 { return true }
+            if octets.0 == 0 && octets.1 == 0 && octets.2 == 0 && octets.3 == 0 { return true }
+        }
+        return false
     }
 
-    // MARK: - Static Helpers (Fast UTF-8 / Skeleton / Edit Distance)
+    /// Parses standard dotted-quad decimal IPv4 (no leading zeros like 0177 so octal obfuscation is not treated as local).
+    private static func parseStandardDecimalIPv4(_ host: String) -> (Int, Int, Int, Int)? {
+        let labels = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard labels.count == 4 else { return nil }
+        var values: [Int] = []
+        values.reserveCapacity(4)
+        for label in labels {
+            guard !label.isEmpty, label.count <= 3 else { return nil }
+            if label.count > 1 && label.first == "0" { return nil }
+            var value = 0
+            for byte in label.utf8 {
+                guard byte >= 48 && byte <= 57 else { return nil }
+                value = value * 10 + Int(byte - 48)
+            }
+            guard value <= 255 else { return nil }
+            values.append(value)
+        }
+        return (values[0], values[1], values[2], values[3])
+    }
 
     static func isIPAddress(_ host: String) -> Bool {
         guard !host.isEmpty else { return false }
         if host.contains(":") { return true } // IPv6 literal
-        let labels = host.split(separator: ".", omittingEmptySubsequences: false)
-        if labels.count == 4 && labels.allSatisfy({ label in
-            guard !label.isEmpty, label.count <= 3 else { return false }
-            var value = 0
-            for byte in label.utf8 {
-                guard byte >= 48 && byte <= 57 else { return false }
-                value = value * 10 + Int(byte - 48)
-            }
-            return value <= 255
-        }) {
-            return true
-        }
-        // Single integer or hex IPv4 literal (e.g. 2130706433, 0x7f000001)
-        if labels.count == 1 {
-            if host.hasPrefix("0x"), host.count > 2,
-               host.dropFirst(2).utf8.allSatisfy({ ($0 >= 48 && $0 <= 57) || ($0 >= 97 && $0 <= 102) }) {
-                return true
-            }
-            if host.utf8.allSatisfy({ $0 >= 48 && $0 <= 57 }) {
-                return true
+        let lower = host.lowercased()
+        let labels = lower.split(separator: ".", omittingEmptySubsequences: false)
+        guard !labels.isEmpty else { return false }
+        return labels.allSatisfy(isNumericOrHexIPLabel)
+    }
+
+    private static func isNumericOrHexIPLabel(_ label: Substring) -> Bool {
+        guard !label.isEmpty else { return false }
+        if label.hasPrefix("0x") {
+            guard label.count > 2 else { return false }
+            return label.dropFirst(2).utf8.allSatisfy {
+                ($0 >= 48 && $0 <= 57) || ($0 >= 97 && $0 <= 102)
             }
         }
-        return false
+        return label.utf8.allSatisfy { $0 >= 48 && $0 <= 57 }
     }
 
     static func tokenizeASCII(_ input: String) -> [String] {
@@ -1431,17 +1793,25 @@ final class PhishingGuard: @unchecked Sendable {
                 }
             }
         } else {
-            for scalar in lower.unicodeScalars {
-                let mapped = unicodeConfusableMap[scalar.value] ?? scalar.value
-                if mapped < 128 {
-                    let byte = UInt8(mapped)
-                    switch byte {
-                    case 48: ascii.append(111)
-                    case 49, 105: ascii.append(108)
-                    default: ascii.append(byte)
+            for ch in lower {
+                // Keep Nordic letters æ/ø/å intact so legitimate Danish IDNs (e.g. københavn.dk) are not folded.
+                if ch == "æ" || ch == "ø" || ch == "å" {
+                    for b in String(ch).utf8 { ascii.append(b) }
+                    continue
+                }
+                let scalars = ch.unicodeScalars
+                if scalars.count == 1, let scalar = scalars.first, let mapped = unicodeConfusableMap[scalar.value] {
+                    appendMappedScalar(mapped, to: &ascii)
+                    continue
+                }
+                let folded = String(ch).folding(options: .diacriticInsensitive, locale: nil)
+                for scalar in folded.unicodeScalars {
+                    let mapped = unicodeConfusableMap[scalar.value] ?? scalar.value
+                    if mapped < 128 {
+                        appendMappedScalar(mapped, to: &ascii)
+                    } else {
+                        for b in String(scalar).utf8 { ascii.append(b) }
                     }
-                } else {
-                    for b in String(scalar).utf8 { ascii.append(b) }
                 }
             }
         }
@@ -1471,8 +1841,17 @@ final class PhishingGuard: @unchecked Sendable {
         return String(decoding: collapsed, as: UTF8.self)
     }
 
-    /// Optimal string alignment (Damerau-Levenshtein) distance on byte arrays with early cutoff.
-    static func damerauLevenshtein(_ a: [UInt8], _ b: [UInt8], maxDistance: Int) -> Int {
+    private static func appendMappedScalar(_ mapped: UInt32, to buffer: inout [UInt8]) {
+        let byte = UInt8(mapped)
+        switch byte {
+        case 48: buffer.append(111)       // '0' -> 'o'
+        case 49, 105: buffer.append(108)  // '1', 'i' -> 'l'
+        default: buffer.append(byte)
+        }
+    }
+
+    /// Optimal string alignment (Damerau-Levenshtein) distance with early cutoff.
+    static func damerauLevenshtein<T: Equatable>(_ a: [T], _ b: [T], maxDistance: Int) -> Int {
         let m = a.count
         let n = b.count
         if abs(m - n) > maxDistance { return maxDistance + 1 }
@@ -1506,10 +1885,6 @@ final class PhishingGuard: @unchecked Sendable {
             swap(&prev, &curr)
         }
         return prev[n]
-    }
-
-    private enum ScriptKind {
-        case latin, cyrillic, greek, other
     }
 
     private static func hasMixedScripts(_ text: String) -> Bool {
@@ -1560,6 +1935,7 @@ final class PhishingGuard: @unchecked Sendable {
         0x0456: 0x69, // і -> i
         0x0458: 0x6A, // ј -> j
         0x0455: 0x73, // ѕ -> s
+        0x04BB: 0x68, // һ -> h
         0x04CF: 0x6C, // ӏ -> l
         0x0501: 0x64, // ԁ -> d
         0x051B: 0x71, // ԛ -> q
@@ -1575,9 +1951,11 @@ final class PhishingGuard: @unchecked Sendable {
         0x03C4: 0x74, // τ -> t
         0x03C5: 0x75, // υ -> u
         0x03C7: 0x78, // χ -> x
+        0x03F2: 0x63, // ϲ -> c
         // Latin lookalikes
         0x0131: 0x69, // ı -> i
         0x0261: 0x67, // ɡ -> g
+        0x0262: 0x67, // ɢ -> g
         0x2113: 0x6C, // ℓ -> l
         0x0251: 0x61  // ɑ -> a
     ]
@@ -1587,27 +1965,37 @@ final class PhishingGuard: @unchecked Sendable {
         case "microsoft.com", "office.com", "live.com", "outlook.com":
             return microsoftOfficialDomains
         case "google.com":
-            return ["google.com", "googleapis.com", "googleusercontent.com", "gstatic.com", "youtube.com", "youtu.be", "goo.gl", "google.dk"]
+            return [
+                "google.com", "gstatic.com", "youtube.com", "youtu.be", "goo.gl",
+                "google.dk", "googletagmanager.com", "googleadservices.com",
+                "withgoogle.com", "google.dev"
+            ]
         case "apple.com", "icloud.com":
-            return ["apple.com", "icloud.com", "me.com", "mac.com", "mzstatic.com"]
+            return ["apple.com", "icloud.com", "me.com", "mac.com", "mzstatic.com", "apple.news", "apple.co"]
         case "paypal.com":
             return ["paypal.com", "paypal.me", "paypalobjects.com"]
+        case "mitid.dk":
+            return ["mitid.dk", "mitid-erhverv.dk"]
         case "1password.com":
             return ["1password.com", "1password.ca", "1password.eu", "1passwordusercontent.com", "agilebits.com"]
         case "flysas.com":
-            return ["flysas.com", "sas.dk", "sas.se", "sas.no", "sasgroup.net"]
+            return ["flysas.com", "flysas.dk", "sas.dk", "sas.se", "sas.no", "sasgroup.net"]
         case "proton.me":
-            return ["proton.me", "protonmail.com", "protonmail.ch", "pm.me"]
+            return ["proton.me", "protonmail.com", "protonmail.ch", "pm.me", "protonvpn.com"]
         case "mastercard.com":
             return ["mastercard.com", "mastercard.dk", "mastercard.us"]
         case "visa.com":
             return ["visa.com", "visa.dk", "visaeurope.com"]
         case "nets.eu":
-            return ["nets.eu", "nexigroup.com", "dibs.dk"]
+            return ["nets.eu", "nets.dk", "nexigroup.com", "dibs.dk"]
+        case "sebkort.com":
+            return ["sebkort.com", "sebkort.dk", "sebkort.se", "eurocard.dk"]
         case "e-boks.dk":
-            return ["e-boks.dk", "eboks.dk", "e-boks.com"]
+            return ["e-boks.dk", "eboks.dk", "e-boks.com", "eboks.com"]
         case "nemlog-in.dk":
             return ["nemlog-in.dk", "nemlogin.dk"]
+        case "minlaege.dk":
+            return ["minlaege.dk", "minlaegeapp.dk"]
         case "danskebank.dk":
             return ["danskebank.dk", "danskebank.com", "danskebank.no", "danskebank.se", "danskebank.fi"]
         case "nordea.dk":
@@ -1615,17 +2003,15 @@ final class PhishingGuard: @unchecked Sendable {
         case "mobilepay.dk":
             return ["mobilepay.dk", "mobilepay.no", "mobilepay.fi", "vippsmobilepay.com"]
         case "shopify.com":
-            return ["shopify.com", "myshopify.com", "shopifyapps.com", "shopifycdn.com"]
+            return ["shopify.com", "shopify.dev", "shopifyapps.com", "shopifycdn.com"]
         case "facebook.com", "instagram.com":
             return ["facebook.com", "fb.com", "fbcdn.net", "instagram.com", "cdninstagram.com", "meta.com", "messenger.com", "whatsapp.com"]
         case "linkedin.com":
             return ["linkedin.com", "lnkd.in", "licdn.com"]
         case "github.com":
-            return ["github.com", "githubusercontent.com", "github.io", "github.dev", "githubassets.com"]
+            return ["github.com", "githubusercontent.com", "github.dev", "githubassets.com", "githubstatus.com", "github.blog"]
         case "cloudflare.com":
-            return ["cloudflare.com", "cloudflareinsights.com", "cloudflarestatus.com"]
-        case "1password.com":
-            return ["1password.com", "1password.eu", "1password.ca", "agilebits.com"]
+            return ["cloudflare.com", "cloudflareinsights.com", "cloudflarestatus.com", "cloudflareaccess.com"]
         case "joejuice.com":
             return ["joejuice.com", "joeandthejuice.com"]
         case "heatharmony.dk":
@@ -1645,6 +2031,7 @@ final class PhishingGuard: @unchecked Sendable {
         case "e-boks.dk": return ["eboks"]
         case "nemlog-in.dk": return ["nemlogin"]
         case "rave-yoga.com": return ["raveyoga"]
+        case "sebkort.com": return ["eurocard"]
         default: return []
         }
     }
