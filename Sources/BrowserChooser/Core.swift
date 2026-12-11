@@ -109,22 +109,44 @@ enum ChooserDestination: Equatable {
 
 enum DestinationPresentation {
     private static let notionHosts: Set<String> = ["app.notion.com", "www.notion.com", "notion.so", "www.notion.so"]
+    private static let pageIDRegex = try! NSRegularExpression(
+        pattern: #"(?:^|[^0-9a-fA-F])(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})(?:$|/)"#
+    )
 
     static func isNotionPage(_ url: URL) -> Bool {
         guard let host = url.host?.lowercased(), notionHosts.contains(host) else { return false }
         guard ["http", "https"].contains(url.scheme?.lowercased() ?? "") else { return false }
         // Page links carry a Notion page ID. Help, login, and marketing pages do not.
-        return url.path.range(of: #"(?:^|[^0-9a-fA-F])(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})(?:$|/)"#, options: .regularExpression) != nil
+        let path = url.path
+        let range = NSRange(path.startIndex..<path.endIndex, in: path)
+        return pageIDRegex.firstMatch(in: path, range: range) != nil
     }
 
     static func destinations(for url: URL, profiles: [BrowserProfile], notionInstalled: Bool) -> [ChooserDestination] {
-        let ordered = ProfilePresentation.ordered(profiles)
-        guard let target = SafeLinkRouting.destination(for: url), isNotionPage(target.url) else {
+        destinations(
+            for: url,
+            profiles: profiles,
+            resolvedDestination: SafeLinkRouting.destination(for: url),
+            alreadyOrdered: false,
+            notionInstalled: { notionInstalled }
+        )
+    }
+
+    static func destinations(
+        for url: URL,
+        profiles: [BrowserProfile],
+        resolvedDestination: RoutingDestination?,
+        alreadyOrdered: Bool = false,
+        notionInstalled: () -> Bool
+    ) -> [ChooserDestination] {
+        let ordered = alreadyOrdered ? profiles : ProfilePresentation.ordered(profiles)
+        guard let target = resolvedDestination, isNotionPage(target.url) else {
             return ordered.map(ChooserDestination.browser)
         }
         let joe = ordered.first { $0.id == "chrome:Default" }
         let browsers = (joe.map { [$0] } ?? []) + ordered.filter { $0.id != "chrome:Default" }
-        return (notionInstalled && !target.isSafeLink ? [.notion] : []) + browsers.map(ChooserDestination.browser)
+        let includeNotion = !target.isSafeLink && notionInstalled()
+        return (includeNotion ? [.notion] : []) + browsers.map(ChooserDestination.browser)
     }
 }
 
@@ -142,7 +164,7 @@ enum URLRouter {
 
     static func validatedIncomingURL(_ url: URL) -> URL? {
         if url.isFileURL { return validatedLocalHTMLURL(url) }
-        return validatedWebURL(from: ["BrowserChooser", url.absoluteString])
+        return validatedWebURL(url)
     }
 
     private static func validatedLocalHTMLURL(_ url: URL) -> URL? {
@@ -155,14 +177,18 @@ enum URLRouter {
 
     static func validatedWebURL(from arguments: [String]) -> URL? {
         for argument in arguments.dropFirst() {
-            guard let url = URL(string: argument),
-                  let scheme = url.scheme?.lowercased(),
-                  ["http", "https"].contains(scheme),
-                  let host = url.host,
-                  !host.isEmpty else { continue }
-            return url
+            guard let url = URL(string: argument), let validated = validatedWebURL(url) else { continue }
+            return validated
         }
         return nil
+    }
+
+    private static func validatedWebURL(_ url: URL) -> URL? {
+        guard let scheme = url.scheme?.lowercased(),
+              ["http", "https"].contains(scheme),
+              let host = url.host,
+              !host.isEmpty else { return nil }
+        return url
     }
 
     static func hostLabel(for url: URL) -> String {
@@ -185,7 +211,7 @@ struct URLQueue {
 }
 
 struct ProfileDiscovery {
-    struct Result {
+    struct Result: Sendable {
         let profiles: [BrowserProfile]
         let issue: String?
     }

@@ -27,6 +27,30 @@ enum RuleError: LocalizedError {
     }
 }
 
+private final class DomainRegexCache: @unchecked Sendable {
+    static let shared = DomainRegexCache()
+    private let lock = NSLock()
+    private var cache: [String: NSRegularExpression] = [:]
+
+    func regex(for domain: String) -> NSRegularExpression? {
+        lock.lock()
+        if let existing = cache[domain] {
+            lock.unlock()
+            return existing
+        }
+        lock.unlock()
+
+        let escaped = NSRegularExpression.escapedPattern(for: domain)
+        let pattern = "(?<![\\p{L}\\p{N}\\p{M}_-])" + escaped + "(?![\\p{L}\\p{N}\\p{M}_.。．｡-])"
+        guard let compiled = try? NSRegularExpression(pattern: pattern) else { return nil }
+
+        lock.lock()
+        cache[domain] = compiled
+        lock.unlock()
+        return compiled
+    }
+}
+
 enum RuleRouting {
     static func normalizedPathPrefix(_ input: String) -> String? {
         let value = input.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -65,27 +89,56 @@ enum RuleRouting {
         guard let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme),
               let host = url.host, let normalized = normalizedHost(host) else { return nil }
         let path = url.path(percentEncoded: true)
-        let safePrefixPath = path.split(separator: "/").allSatisfy { segment in
-            guard let decoded = String(segment).removingPercentEncoding else { return false }
-            return decoded != "." && decoded != ".." && !decoded.contains("/") && !decoded.contains("\\")
-        }
-        let hostMatch = rules.filter { rule in
-            guard rule.kind == .host, rule.enabled, rule.host == normalized else { return false }
-            guard let prefix = rule.pathPrefix else { return true }
-            return safePrefixPath && (path == prefix || path.hasPrefix(prefix + "/"))
-        }.max { ($0.pathPrefix?.count ?? 0) < ($1.pathPrefix?.count ?? 0) }
-        if let hostMatch { return hostMatch }
-        if let domainMatch = rules.first(where: { $0.enabled && $0.kind == .urlDomain && containsDomain($0.host, in: url) }) { return domainMatch }
-        let text = url.absoluteString.removingPercentEncoding?.lowercased() ?? url.absoluteString.lowercased()
-        return rules.first { $0.enabled && $0.kind == .urlText && text.contains($0.host) }
-    }
+        var safePrefixPathChecked = false
+        var safePrefixPath = false
 
-    // Decode once so query emails and escaped destinations use the same domain boundaries.
-    private static func containsDomain(_ domain: String, in url: URL) -> Bool {
-        guard let decoded = url.absoluteString.removingPercentEncoding else { return false }
-        let escaped = NSRegularExpression.escapedPattern(for: domain)
-        let pattern = "(?<![\\p{L}\\p{N}\\p{M}_-])" + escaped + "(?![\\p{L}\\p{N}\\p{M}_.。．｡-])"
-        return decoded.lowercased().range(of: pattern, options: .regularExpression) != nil
+        var bestHostRule: RoutingRule?
+        var bestPrefixLength = -1
+        for rule in rules where rule.enabled && rule.kind == .host && rule.host == normalized {
+            if let prefix = rule.pathPrefix {
+                if !safePrefixPathChecked {
+                    safePrefixPath = path.split(separator: "/").allSatisfy { segment in
+                        guard let decoded = String(segment).removingPercentEncoding else { return false }
+                        return decoded != "." && decoded != ".." && !decoded.contains("/") && !decoded.contains("\\")
+                    }
+                    safePrefixPathChecked = true
+                }
+                guard safePrefixPath, path == prefix || path.hasPrefix(prefix + "/") else { continue }
+            }
+            let prefixLength = rule.pathPrefix?.count ?? 0
+            if bestHostRule == nil || prefixLength > bestPrefixLength {
+                bestHostRule = rule
+                bestPrefixLength = prefixLength
+            }
+        }
+        if let bestHostRule { return bestHostRule }
+
+        var decodedLowercasedChecked = false
+        var decodedLowercased: String?
+        func getDecodedLowercased() -> String? {
+            if !decodedLowercasedChecked {
+                decodedLowercased = url.absoluteString.removingPercentEncoding?.lowercased()
+                decodedLowercasedChecked = true
+            }
+            return decodedLowercased
+        }
+
+        if rules.contains(where: { $0.enabled && $0.kind == .urlDomain }),
+           let text = getDecodedLowercased() {
+            let fullRange = NSRange(text.startIndex..<text.endIndex, in: text)
+            for rule in rules where rule.enabled && rule.kind == .urlDomain {
+                guard !rule.host.isEmpty, text.contains(rule.host),
+                      let regex = DomainRegexCache.shared.regex(for: rule.host),
+                      regex.firstMatch(in: text, range: fullRange) != nil else { continue }
+                return rule
+            }
+        }
+
+        if rules.contains(where: { $0.enabled && $0.kind == .urlText }) {
+            let text = getDecodedLowercased() ?? url.absoluteString.lowercased()
+            return rules.first { $0.enabled && $0.kind == .urlText && text.contains($0.host) }
+        }
+        return nil
     }
 
     static func availableProfile(for rule: RoutingRule, profiles: [BrowserProfile], directoryExists: (BrowserProfile) -> Bool = { profile in
@@ -179,23 +232,47 @@ struct AddRuleArguments: Equatable {
     }
 }
 
-final class RoutingRuleStore {
+final class RoutingRuleStore: @unchecked Sendable {
     private let defaults: UserDefaults
     private let key = "routingRules.v1"
+    private let lock = NSLock()
+    private var hasCache = false
+    private var cachedData: Data?
+    private var cachedRules: [RoutingRule] = []
 
     init(defaults: UserDefaults = .standard) { self.defaults = defaults }
 
     func load() -> [RoutingRule] {
-        guard let data = defaults.data(forKey: key), let decoded = try? JSONDecoder().decode([RoutingRule].self, from: data) else { return [] }
-        var seen = Set<String>()
-        return decoded.filter { rule in
-            guard RuleRouting.normalizedHost(rule.host) == rule.host,
-                  (rule.kind == .host || rule.pathPrefix == nil),
-                  rule.pathPrefix.map({ RuleRouting.normalizedPathPrefix($0) == $0 }) ?? true,
-                  BrowserProfile.validID(rule.profileID), !seen.contains(rule.id) else { return false }
-            seen.insert(rule.id)
-            return true
+        let data = defaults.data(forKey: key)
+        lock.lock()
+        if hasCache && data == cachedData {
+            let cached = cachedRules
+            lock.unlock()
+            return cached
         }
+        lock.unlock()
+
+        let loaded: [RoutingRule]
+        if let data, let decoded = try? JSONDecoder().decode([RoutingRule].self, from: data) {
+            var seen = Set<String>()
+            loaded = decoded.filter { rule in
+                guard RuleRouting.normalizedHost(rule.host) == rule.host,
+                      (rule.kind == .host || rule.pathPrefix == nil),
+                      rule.pathPrefix.map({ RuleRouting.normalizedPathPrefix($0) == $0 }) ?? true,
+                      BrowserProfile.validID(rule.profileID), !seen.contains(rule.id) else { return false }
+                seen.insert(rule.id)
+                return true
+            }
+        } else {
+            loaded = []
+        }
+
+        lock.lock()
+        cachedData = data
+        cachedRules = loaded
+        hasCache = true
+        lock.unlock()
+        return loaded
     }
 
     func save(_ rules: [RoutingRule]) throws {
@@ -207,6 +284,20 @@ final class RoutingRuleStore {
             guard BrowserProfile.validID(rule.profileID) else { throw RuleError.invalidProfile }
             guard seen.insert(rule.id).inserted else { throw RuleError.duplicateHost }
         }
-        defaults.set(try JSONEncoder().encode(rules), forKey: key)
+        let encoded = try JSONEncoder().encode(rules)
+        defaults.set(encoded, forKey: key)
+        lock.lock()
+        cachedData = encoded
+        cachedRules = rules
+        hasCache = true
+        lock.unlock()
+    }
+
+    func invalidateCache() {
+        lock.lock()
+        hasCache = false
+        cachedData = nil
+        cachedRules = []
+        lock.unlock()
     }
 }
