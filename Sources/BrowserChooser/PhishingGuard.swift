@@ -792,6 +792,10 @@ final class PhishingGuard: @unchecked Sendable {
         let rawHost = targetURL.host(percentEncoded: false) ?? targetURL.host ?? ""
         let trimmedHost = rawHost.hasSuffix(".") ? String(rawHost.dropLast()) : rawHost
         let lowerHost = trimmedHost.lowercased()
+        // Local dev servers are the user's own, so plain http, ports and IPs there are expected.
+        if ["localhost", "127.0.0.1", "::1", "[::1]"].contains(lowerHost) || lowerHost.hasSuffix(".localhost") || lowerHost.hasSuffix(".test") {
+            return .clean
+        }
         let hostParts = URLDisplayFormatter.splitHost(lowerHost)
         let registrableDomain = hostParts.registrableDomain.lowercased()
         let isIP = Self.isIPAddress(lowerHost)
@@ -1061,8 +1065,8 @@ final class PhishingGuard: @unchecked Sendable {
             if hasPunycode {
                 signals.append(PhishingSignal(
                     kind: .lookalikeDomain,
-                    severity: .danger,
-                    reason: "Punycode (IDN) domain"
+                    severity: .info,
+                    reason: "International (IDN) domain"
                 ))
             } else if mixedScripts {
                 signals.append(PhishingSignal(
@@ -1119,16 +1123,19 @@ final class PhishingGuard: @unchecked Sendable {
                 }
 
                 // 2d. Brand label in path on an unrelated domain
+                var matchedOnlyInPath = false
                 if !matchedBrand && !pathSegments.isEmpty && !isTrustedTenant && !isPublicUserHosting {
                     if matchesBrandInPath(entry: entry, pathSegments: pathSegments, pathTokens: pathTokens, hasLure: hasLureInURL) {
                         matchedBrand = true
+                        matchedOnlyInPath = true
                     }
                 }
 
                 if matchedBrand {
+                    // A brand in the path alone is common on blogs and docs; only the host form is danger.
                     signals.append(PhishingSignal(
                         kind: .brandInOtherDomain,
-                        severity: .danger,
+                        severity: matchedOnlyInPath && !hasLureInURL ? .warn : .danger,
                         reason: "\(entry.domain) name inside \(registrableDomain)"
                     ))
                     break
@@ -1141,10 +1148,11 @@ final class PhishingGuard: @unchecked Sendable {
 
     private func maxEditDistance(for entry: ProtectedEntry, candidateTLD: String) -> Int? {
         let length = entry.sld.count
-        if length >= 6 { return 2 }
-        if length == 5 { return candidateTLD == entry.tld ? 2 : 1 }
-        if length == 4 { return candidateTLD == entry.tld ? 1 : nil }
-        return candidateTLD == entry.tld ? 1 : nil
+        // Short names collide with real words (noodle/google), so allow 2 edits only on long names; homoglyph skeletons still catch micros0ft.
+        if length >= 8 { return 2 }
+        if length >= 6 { return 1 }
+        if length == 5 { return candidateTLD == entry.tld ? 1 : nil }
+        return nil
     }
 
     private func containsDomainToken(_ domain: String, in text: String) -> Bool {

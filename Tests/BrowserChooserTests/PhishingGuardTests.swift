@@ -49,7 +49,6 @@ final class PhishingGuardTests: XCTestCase {
             // Punycode / IDN
             "https://xn--80ak6aa92e.com/",         // Cyrillic apple.com
             "https://xn--pple-43d.com/login",      // Mixed Cyrillic а + Latin pple
-            "https://xn--kbenhavn-54a.dk/",        // Punycode IDN
             // Homoglyphs: 0/o, 1/l/i, rn/m, vv/w
             "https://micros0ft.com/",
             "https://m1crosoft.com/",
@@ -83,6 +82,22 @@ final class PhishingGuardTests: XCTestCase {
                 result.signals.contains { $0.kind == .lookalikeDomain },
                 "Expected lookalikeDomain for \(raw), got \(result.signals)"
             )
+        }
+    }
+
+    func testCommonFalsePositivesStayBelowDanger() {
+        let guardEngine = PhishingGuard()
+        let cases: [(String, PhishingSeverity)] = [
+            ("https://xn--kbenhavn-54a.dk/", .info),          // Danish IDN, no brand match
+            ("https://noodle.com/", .info),                    // two edits from google
+            ("https://news.example.com/paypal", .warn),        // brand in path only
+            ("http://localhost:3000/login", .none),
+            ("http://127.0.0.1:8080/", .none),
+            ("http://app.test/verify", .none)
+        ]
+        for (raw, expected) in cases {
+            let result = guardEngine.evaluate(url: URL(string: raw)!)
+            XCTAssertEqual(result.level, expected, "\(raw): \(result.signals)")
         }
     }
 
