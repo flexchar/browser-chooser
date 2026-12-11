@@ -3,46 +3,173 @@ import Foundation
 
 @MainActor
 final class ChooserWindowController: NSWindowController {
-    let requestID = UUID()
-    private let choose: @MainActor (ChooserWindowController, ChooserDestination) -> Void
-    private let closed: @MainActor (ChooserWindowController) -> Void
-    private let settings: @MainActor () -> Void
+    private(set) var requestID = UUID()
+    private var choose: @MainActor (ChooserWindowController, ChooserDestination) -> Void
+    private var closed: @MainActor (ChooserWindowController) -> Void
+    private var settings: @MainActor () -> Void
+    private let chooserView: ChooserView
+    private var lastContentSize: NSSize
     private var isLaunching = false
     private var isShowingSettings = false
+    private var isPresented: Bool
 
-    init(url: URL, destinations: [ChooserDestination], issues: [String], settings: @escaping @MainActor () -> Void = {}, choose: @escaping @MainActor (ChooserWindowController, ChooserDestination) -> Void,
-         closed: @escaping @MainActor (ChooserWindowController) -> Void) {
+    convenience init(
+        url: URL,
+        destinations: [ChooserDestination],
+        issues: [String],
+        settings: @escaping @MainActor () -> Void = {},
+        choose: @escaping @MainActor (ChooserWindowController, ChooserDestination) -> Void,
+        closed: @escaping @MainActor (ChooserWindowController) -> Void
+    ) {
+        self.init(
+            initialURL: url,
+            initialDestinations: destinations,
+            issues: issues,
+            isPresented: true,
+            settings: settings,
+            choose: choose,
+            closed: closed
+        )
+    }
+
+    convenience init(prewarmedDestinations destinations: [ChooserDestination]) {
+        self.init(
+            initialURL: URL(string: "https://example.com")!,
+            initialDestinations: destinations,
+            issues: [],
+            isPresented: false,
+            settings: {},
+            choose: { _, _ in },
+            closed: { _ in }
+        )
+        window?.contentView?.layoutSubtreeIfNeeded()
+    }
+
+    private init(
+        initialURL: URL,
+        initialDestinations: [ChooserDestination],
+        issues: [String],
+        isPresented: Bool,
+        settings: @escaping @MainActor () -> Void,
+        choose: @escaping @MainActor (ChooserWindowController, ChooserDestination) -> Void,
+        closed: @escaping @MainActor (ChooserWindowController) -> Void
+    ) {
         self.choose = choose
         self.closed = closed
         self.settings = settings
+        self.isPresented = isPresented
+        self.lastContentSize = ChooserView.contentSize(for: initialDestinations.count)
+
         let window = ChooserPanel(contentRect: .zero, styleMask: .borderless, backing: .buffered, defer: false)
         window.title = "Choose a browser"
+
+        var onSettings: (@MainActor () -> Void)?
+        var onChoose: (@MainActor (ChooserDestination) -> Void)?
+        let viewController = ChooserView(
+            url: initialURL,
+            destinations: initialDestinations,
+            issues: issues,
+            settings: { onSettings?() },
+            choose: { destination in onChoose?(destination) }
+        )
+        self.chooserView = viewController
+
         super.init(window: window)
-        window.delegate = self
-        window.contentViewController = ChooserView(url: url, destinations: destinations, issues: issues, settings: { [weak self] in self?.openSettings() }) { [weak self] destination in
+
+        onSettings = { [weak self] in self?.openSettings() }
+        onChoose = { [weak self] destination in
             guard let self else { return }
             self.choose(self, destination)
         }
-        window.setContentSize(ChooserView.contentSize(for: destinations.count))
-        let pointer = NSEvent.mouseLocation
-        if let screen = NSScreen.screens.first(where: { $0.frame.contains(pointer) }) ?? NSScreen.main ?? NSScreen.screens.first {
-            window.setFrame(ChooserPlacement.frame(for: window.frame.size, near: pointer, in: screen.visibleFrame), display: false)
+        viewController.dismissWindow = { [weak self] in self?.dismiss() }
+
+        window.delegate = self
+        window.contentViewController = viewController
+        window.setContentSize(lastContentSize)
+        if isPresented {
+            updateFrameNearPointer(sizeChanged: false)
         }
     }
 
     required init?(coder: NSCoder) { nil }
 
+    func configure(
+        url: URL,
+        destinations: [ChooserDestination],
+        issues: [String],
+        settings: @escaping @MainActor () -> Void = {},
+        choose: @escaping @MainActor (ChooserWindowController, ChooserDestination) -> Void,
+        closed: @escaping @MainActor (ChooserWindowController) -> Void
+    ) {
+        requestID = UUID()
+        isLaunching = false
+        isShowingSettings = false
+        isPresented = true
+        self.settings = settings
+        self.choose = choose
+        self.closed = closed
+
+        chooserView.configure(url: url, destinations: destinations, issues: issues)
+
+        let newSize = ChooserView.contentSize(for: destinations.count)
+        let sizeChanged = newSize != lastContentSize
+        if sizeChanged {
+            window?.setContentSize(newSize)
+            lastContentSize = newSize
+        }
+        updateFrameNearPointer(sizeChanged: sizeChanged)
+    }
+
+    func present() {
+        chooserView.activateKeyMonitor()
+        window?.makeKeyAndOrderFront(nil)
+    }
+
+    func dismiss() {
+        guard isPresented else { return }
+        isPresented = false
+        isLaunching = false
+        isShowingSettings = false
+        chooserView.deactivateKeyMonitor()
+        window?.orderOut(nil)
+        closed(self)
+    }
+
     func beginLaunch() -> Bool {
         guard !isLaunching else { return false }
         isLaunching = true
+        chooserView.deactivateKeyMonitor()
         return true
     }
 
     func finishLaunch() { isLaunching = false }
     private func openSettings() { settings() }
-    func hideForSettings() { isShowingSettings = true; window?.orderOut(nil) }
-    func resumeAfterSettings() { isShowingSettings = false; showWindow(nil) }
-    var shouldCloseOnResignKey: Bool { !isLaunching && !isShowingSettings && window?.attachedSheet == nil }
+
+    func hideForSettings() {
+        isShowingSettings = true
+        chooserView.deactivateKeyMonitor()
+        window?.orderOut(nil)
+    }
+
+    func resumeAfterSettings() {
+        isShowingSettings = false
+        present()
+    }
+
+    var shouldCloseOnResignKey: Bool {
+        isPresented && !isLaunching && !isShowingSettings && window?.attachedSheet == nil
+    }
+
+    private func updateFrameNearPointer(sizeChanged: Bool) {
+        guard let window else { return }
+        let pointer = NSEvent.mouseLocation
+        if let screen = NSScreen.screens.first(where: { $0.frame.contains(pointer) }) ?? NSScreen.main ?? NSScreen.screens.first {
+            window.setFrame(ChooserPlacement.frame(for: window.frame.size, near: pointer, in: screen.visibleFrame), display: false)
+        }
+        if sizeChanged {
+            window.invalidateShadow()
+        }
+    }
 }
 
 private final class ChooserPanel: NSPanel {
@@ -56,7 +183,9 @@ private final class ChooserPanel: NSPanel {
         isOpaque = false
         backgroundColor = .clear
         hasShadow = true
-        animationBehavior = .utilityWindow
+        animationBehavior = .none
+        isReleasedWhenClosed = false
+        collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .transient]
     }
 }
 
@@ -80,10 +209,10 @@ enum ChooserPlacement {
 }
 
 extension ChooserWindowController: NSWindowDelegate {
-    func windowWillClose(_ notification: Notification) { closed(self) }
+    func windowWillClose(_ notification: Notification) { dismiss() }
 
     func windowDidResignKey(_ notification: Notification) {
-        if shouldCloseOnResignKey { close() }
+        if shouldCloseOnResignKey { dismiss() }
     }
 }
 
@@ -98,14 +227,27 @@ final class ChooserView: NSViewController {
         NSSize(width: width, height: CGFloat(min(profileCount, 7)) * rowHeight + listPadding + footerHeight)
     }
 
-    private let destinations: [ChooserDestination]
+    private var destinations: [ChooserDestination] = []
     private let choose: @MainActor (ChooserDestination) -> Void
     private let settings: @MainActor () -> Void
+    var dismissWindow: (@MainActor () -> Void)?
     private var keyMonitor: Any?
-    private var rows: [ChooserRowButton] = []
+    private var rowPool: [ChooserRowButton] = []
+    private var activeRows: [ChooserRowButton] = []
+    private var activeWidthConstraints: [ObjectIdentifier: NSLayoutConstraint] = [:]
 
-    init(url: URL, destinations: [ChooserDestination], issues: [String], settings: @escaping @MainActor () -> Void = {}, choose: @escaping @MainActor (ChooserDestination) -> Void) {
-        self.destinations = destinations
+    private let list = FlippedStackView()
+    private let scroll = NSScrollView()
+    private let host = NSTextField(labelWithString: "")
+    private let warning = NSTextField(labelWithString: "⚠")
+
+    init(
+        url: URL,
+        destinations: [ChooserDestination],
+        issues: [String],
+        settings: @escaping @MainActor () -> Void = {},
+        choose: @escaping @MainActor (ChooserDestination) -> Void
+    ) {
         self.choose = choose
         self.settings = settings
         super.init(nibName: nil, bundle: nil)
@@ -117,30 +259,12 @@ final class ChooserView: NSViewController {
         background.layer?.backgroundColor = NSColor(calibratedWhite: 0.16, alpha: 0.98).cgColor
         view = background
 
-        let list = FlippedStackView()
         list.orientation = .vertical
         list.alignment = .leading
         list.spacing = 0
         list.edgeInsets = NSEdgeInsets(top: 6, left: 7, bottom: 6, right: 7)
         list.translatesAutoresizingMaskIntoConstraints = false
-        for (index, destination) in destinations.enumerated() {
-            let row = ChooserRowButton(destination: destination, shortcut: index < 9 ? index + 1 : nil)
-            row.tag = index
-            row.target = self
-            row.action = #selector(selectProfile(_:))
-            row.isSelectedRow = index == 0
-            row.onHover = { [weak self, weak row] in
-                guard let self, let row else { return }
-                for item in self.rows { item.isSelectedRow = item === row }
-            }
-            list.addArrangedSubview(row)
-            row.heightAnchor.constraint(equalToConstant: Self.rowHeight).isActive = true
-            row.widthAnchor.constraint(equalTo: list.widthAnchor, constant: -14).isActive = true
-            rows.append(row)
-        }
 
-        let scroll = NSScrollView()
-        scroll.hasVerticalScroller = destinations.count > 7
         scroll.autohidesScrollers = true
         scroll.drawsBackground = false
         scroll.borderType = .noBorder
@@ -154,12 +278,10 @@ final class ChooserView: NSViewController {
         divider.translatesAutoresizingMaskIntoConstraints = false
         background.addSubview(divider)
 
-        let host = NSTextField(labelWithString: URLRouter.hostLabel(for: url))
         host.font = .systemFont(ofSize: 11, weight: .medium)
         host.textColor = NSColor(calibratedWhite: 0.66, alpha: 1)
         host.alignment = .center
         host.lineBreakMode = .byTruncatingMiddle
-        host.toolTip = ([url.absoluteString] + issues).joined(separator: "\n")
         host.translatesAutoresizingMaskIntoConstraints = false
         background.addSubview(host)
 
@@ -171,18 +293,10 @@ final class ChooserView: NSViewController {
         settingsButton.translatesAutoresizingMaskIntoConstraints = false
         background.addSubview(settingsButton)
 
-        if !issues.isEmpty {
-            let warning = NSTextField(labelWithString: "⚠")
-            warning.font = .systemFont(ofSize: 11)
-            warning.textColor = .systemYellow
-            warning.toolTip = issues.joined(separator: "\n")
-            warning.translatesAutoresizingMaskIntoConstraints = false
-            background.addSubview(warning)
-            NSLayoutConstraint.activate([
-                warning.leadingAnchor.constraint(equalTo: background.leadingAnchor, constant: 12),
-                warning.centerYAnchor.constraint(equalTo: host.centerYAnchor)
-            ])
-        }
+        warning.font = .systemFont(ofSize: 11)
+        warning.textColor = .systemYellow
+        warning.translatesAutoresizingMaskIntoConstraints = false
+        background.addSubview(warning)
 
         NSLayoutConstraint.activate([
             scroll.topAnchor.constraint(equalTo: background.topAnchor),
@@ -194,34 +308,117 @@ final class ChooserView: NSViewController {
             divider.trailingAnchor.constraint(equalTo: background.trailingAnchor, constant: -7),
             divider.bottomAnchor.constraint(equalTo: background.bottomAnchor, constant: -Self.footerHeight),
             divider.heightAnchor.constraint(equalToConstant: 1),
+            warning.leadingAnchor.constraint(equalTo: background.leadingAnchor, constant: 12),
+            warning.centerYAnchor.constraint(equalTo: host.centerYAnchor),
             host.leadingAnchor.constraint(equalTo: background.leadingAnchor, constant: 30),
             host.trailingAnchor.constraint(equalTo: background.trailingAnchor, constant: -30),
-            host.centerYAnchor.constraint(equalTo: background.bottomAnchor, constant: -Self.footerHeight / 2)
-            ,settingsButton.trailingAnchor.constraint(equalTo: background.trailingAnchor, constant: -8),
+            host.centerYAnchor.constraint(equalTo: background.bottomAnchor, constant: -Self.footerHeight / 2),
+            settingsButton.trailingAnchor.constraint(equalTo: background.trailingAnchor, constant: -8),
             settingsButton.centerYAnchor.constraint(equalTo: host.centerYAnchor),
             settingsButton.widthAnchor.constraint(equalToConstant: 24)
         ])
+
+        configure(url: url, destinations: destinations, issues: issues)
     }
 
     required init?(coder: NSCoder) { nil }
 
-    override func viewDidAppear() {
-        super.viewDidAppear()
+    func configure(url: URL, destinations: [ChooserDestination], issues: [String]) {
+        host.stringValue = URLRouter.hostLabel(for: url)
+        host.toolTip = ([url.absoluteString] + issues).joined(separator: "\n")
+        warning.isHidden = issues.isEmpty
+        warning.toolTip = issues.isEmpty ? nil : issues.joined(separator: "\n")
+        scroll.hasVerticalScroller = destinations.count > 7
+
+        if destinations == self.destinations && activeRows.count == destinations.count {
+            for (index, row) in activeRows.enumerated() {
+                row.isSelectedRow = index == 0
+            }
+            resetScrollToTop()
+            return
+        }
+
+        self.destinations = destinations
+        while activeRows.count > destinations.count {
+            let row = activeRows.removeLast()
+            if let constraint = activeWidthConstraints.removeValue(forKey: ObjectIdentifier(row)) {
+                constraint.isActive = false
+            }
+            list.removeArrangedSubview(row)
+            row.removeFromSuperview()
+            rowPool.append(row)
+        }
+
+        while activeRows.count < destinations.count {
+            let row = rowPool.popLast() ?? makeRowButton()
+            list.addArrangedSubview(row)
+            let widthConstraint = row.widthAnchor.constraint(equalTo: list.widthAnchor, constant: -14)
+            widthConstraint.isActive = true
+            activeWidthConstraints[ObjectIdentifier(row)] = widthConstraint
+            activeRows.append(row)
+        }
+
+        for (index, destination) in destinations.enumerated() {
+            let row = activeRows[index]
+            row.tag = index
+            row.configure(destination: destination, shortcut: index < 9 ? index + 1 : nil)
+            row.isSelectedRow = index == 0
+        }
+        resetScrollToTop()
+    }
+
+    func activateKeyMonitor() {
+        guard keyMonitor == nil else { return }
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self else { return event }
             guard self.view.window === NSApp.keyWindow, self.view.window?.attachedSheet == nil else { return event }
-            if event.keyCode == 53 { self.view.window?.close(); return nil }
+            if event.keyCode == 53 {
+                if let dismissWindow = self.dismissWindow {
+                    dismissWindow()
+                } else {
+                    self.view.window?.close()
+                }
+                return nil
+            }
             if let text = event.characters, let number = Int(text), (1...min(9, self.destinations.count)).contains(number) {
-                self.choose(self.destinations[number - 1]); return nil
+                self.choose(self.destinations[number - 1])
+                return nil
             }
             return event
         }
     }
 
+    func deactivateKeyMonitor() {
+        if let keyMonitor {
+            NSEvent.removeMonitor(keyMonitor)
+            self.keyMonitor = nil
+        }
+    }
+
+    override func viewDidAppear() {
+        super.viewDidAppear()
+        activateKeyMonitor()
+    }
+
     override func viewWillDisappear() {
         super.viewWillDisappear()
-        if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
-        keyMonitor = nil
+        deactivateKeyMonitor()
+    }
+
+    private func makeRowButton() -> ChooserRowButton {
+        let row = ChooserRowButton()
+        row.target = self
+        row.action = #selector(selectProfile(_:))
+        row.onHover = { [weak self, weak row] in
+            guard let self, let row else { return }
+            for item in self.activeRows { item.isSelectedRow = item === row }
+        }
+        return row
+    }
+
+    private func resetScrollToTop() {
+        scroll.contentView.scroll(to: .zero)
+        scroll.reflectScrolledClipView(scroll.contentView)
     }
 
     @objc private func selectProfile(_ sender: NSButton) { choose(destinations[sender.tag]) }
@@ -237,17 +434,21 @@ private final class ChooserRowButton: NSButton {
     var isSelectedRow = false { didSet { updateBackground() } }
     var onHover: (() -> Void)?
 
-    init(destination: ChooserDestination, shortcut: Int?) {
+    private let number = NSTextField(labelWithString: "")
+    private let browser = NSTextField(labelWithString: "")
+    private let profileName = NSTextField(labelWithString: "")
+    private let icon = NSImageView()
+    private var currentDestination: ChooserDestination?
+    private var currentShortcut: Int?
+
+    init() {
         super.init(frame: .zero)
         title = ""
         isBordered = false
         wantsLayer = true
         layer?.cornerRadius = 8
-        toolTip = destination == .notion ? "Opens with accounts signed into Notion" : destination.displayName
-        setAccessibilityLabel(destination.displayName)
         translatesAutoresizingMaskIntoConstraints = false
 
-        let number = NSTextField(labelWithString: shortcut.map { "\($0)." } ?? "")
         number.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
         number.textColor = NSColor(calibratedWhite: 0.78, alpha: 1)
         number.alignment = .left
@@ -255,12 +456,6 @@ private final class ChooserRowButton: NSButton {
         number.translatesAutoresizingMaskIntoConstraints = false
         addSubview(number)
 
-        let browser = NSTextField(labelWithString: {
-            switch destination {
-            case .notion: "Notion"
-            case .browser(let profile): profile.browser.displayName
-            }
-        }())
         browser.font = .systemFont(ofSize: 13, weight: .medium)
         browser.textColor = .white
         browser.alignment = .left
@@ -268,12 +463,6 @@ private final class ChooserRowButton: NSButton {
         browser.translatesAutoresizingMaskIntoConstraints = false
         addSubview(browser)
 
-        let profileName = NSTextField(labelWithString: {
-            switch destination {
-            case .notion: "App"
-            case .browser(let profile): profile.browser == .safari ? "" : profile.menuName
-            }
-        }())
         profileName.font = .systemFont(ofSize: 13, weight: .medium)
         profileName.textColor = .white
         profileName.alignment = .left
@@ -282,21 +471,12 @@ private final class ChooserRowButton: NSButton {
         profileName.translatesAutoresizingMaskIntoConstraints = false
         addSubview(profileName)
 
-        let icon = NSImageView()
-        let bundleID: String = {
-            switch destination {
-            case .notion: "notion.id"
-            case .browser(let profile): profile.browser.bundleIdentifier
-            }
-        }()
-        if let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
-            icon.image = NSWorkspace.shared.icon(forFile: appURL.path)
-        }
         icon.imageScaling = .scaleProportionallyDown
         icon.translatesAutoresizingMaskIntoConstraints = false
         addSubview(icon)
 
         NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: ChooserView.rowHeight),
             number.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
             number.centerYAnchor.constraint(equalTo: centerYAnchor),
             number.widthAnchor.constraint(equalToConstant: 20),
@@ -315,6 +495,32 @@ private final class ChooserRowButton: NSButton {
     }
 
     required init?(coder: NSCoder) { nil }
+
+    func configure(destination: ChooserDestination, shortcut: Int?) {
+        if currentDestination == destination && currentShortcut == shortcut && icon.image != nil {
+            return
+        }
+        currentDestination = destination
+        currentShortcut = shortcut
+        toolTip = destination == .notion ? "Opens with accounts signed into Notion" : destination.displayName
+        setAccessibilityLabel(destination.displayName)
+        number.stringValue = shortcut.map { "\($0)." } ?? ""
+
+        switch destination {
+        case .notion:
+            browser.stringValue = "Notion"
+            profileName.stringValue = "App"
+        case .browser(let profile):
+            browser.stringValue = profile.browser.displayName
+            profileName.stringValue = profile.browser == .safari ? "" : profile.menuName
+        }
+
+        let bundleID: String = switch destination {
+        case .notion: "notion.id"
+        case .browser(let profile): profile.browser.bundleIdentifier
+        }
+        icon.image = AppAssetCache.shared.icon(forBundleIdentifier: bundleID)
+    }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
         super.hitTest(point) == nil ? nil : self
