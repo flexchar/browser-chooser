@@ -12,6 +12,7 @@ final class ChooserWindowController: NSWindowController {
     private var isLaunching = false
     private var isShowingSettings = false
     private var isPresented: Bool
+    private var currentRowCount = 0
 
     convenience init(
         url: URL,
@@ -19,6 +20,7 @@ final class ChooserWindowController: NSWindowController {
         issues: [String],
         suggestedProfileID: String? = nil,
         sourceApp: SourceApp? = nil,
+        guardAssessment: PhishingAssessment = .clean,
         settings: @escaping @MainActor () -> Void = {},
         choose: @escaping @MainActor (ChooserWindowController, ChooserDestination) -> Void,
         closed: @escaping @MainActor (ChooserWindowController) -> Void
@@ -31,6 +33,7 @@ final class ChooserWindowController: NSWindowController {
             header: header,
             sourceApp: sourceApp,
             issues: issues,
+            guardAssessment: guardAssessment,
             showSettingsButton: true,
             isPresented: true,
             settings: settings,
@@ -46,6 +49,7 @@ final class ChooserWindowController: NSWindowController {
         mailto: MailtoLink,
         destinations: [MailtoDestination],
         sourceApp: SourceApp? = nil,
+        guardAssessment: PhishingAssessment = .clean,
         choose: @escaping @MainActor (ChooserWindowController, MailtoDestination) -> Void,
         closed: @escaping @MainActor (ChooserWindowController) -> Void
     ) {
@@ -57,6 +61,7 @@ final class ChooserWindowController: NSWindowController {
             header: header,
             sourceApp: sourceApp,
             issues: [],
+            guardAssessment: guardAssessment,
             showSettingsButton: false,
             isPresented: true,
             settings: {},
@@ -78,6 +83,7 @@ final class ChooserWindowController: NSWindowController {
             header: header,
             sourceApp: nil,
             issues: [],
+            guardAssessment: .clean,
             showSettingsButton: true,
             isPresented: false,
             settings: {},
@@ -93,6 +99,7 @@ final class ChooserWindowController: NSWindowController {
         header: HeaderDisplay,
         sourceApp: SourceApp?,
         issues: [String],
+        guardAssessment: PhishingAssessment,
         showSettingsButton: Bool,
         isPresented: Bool,
         settings: @escaping @MainActor () -> Void,
@@ -104,6 +111,7 @@ final class ChooserWindowController: NSWindowController {
         self.settings = settings
         self.isPresented = isPresented
         self.lastContentSize = .zero
+        self.currentRowCount = rows.count
 
         let window = ChooserPanel(
             contentRect: NSRect(x: 0, y: 0, width: ChooserView.width, height: 240),
@@ -120,6 +128,7 @@ final class ChooserWindowController: NSWindowController {
             header: header,
             sourceApp: sourceApp,
             issues: issues,
+            guardAssessment: guardAssessment,
             showSettingsButton: showSettingsButton,
             settings: { onSettings?() },
             selectIndex: { index in onSelectIndex?(index) }
@@ -134,6 +143,7 @@ final class ChooserWindowController: NSWindowController {
             self.selectIndex(self, index)
         }
         viewController.dismissWindow = { [weak self] in self?.dismiss() }
+        viewController.onPreferredSizeChanged = { [weak self] in self?.syncWindowSizePreservingOrigin() }
 
         window.delegate = self
         window.contentViewController = viewController
@@ -153,6 +163,7 @@ final class ChooserWindowController: NSWindowController {
         issues: [String],
         suggestedProfileID: String? = nil,
         sourceApp: SourceApp? = nil,
+        guardAssessment: PhishingAssessment = .clean,
         settings: @escaping @MainActor () -> Void = {},
         choose: @escaping @MainActor (ChooserWindowController, ChooserDestination) -> Void,
         closed: @escaping @MainActor (ChooserWindowController) -> Void
@@ -165,6 +176,7 @@ final class ChooserWindowController: NSWindowController {
             header: header,
             sourceApp: sourceApp,
             issues: issues,
+            guardAssessment: guardAssessment,
             showSettingsButton: true,
             settings: settings,
             selectIndex: { controller, index in
@@ -179,6 +191,7 @@ final class ChooserWindowController: NSWindowController {
         mailto: MailtoLink,
         destinations: [MailtoDestination],
         sourceApp: SourceApp? = nil,
+        guardAssessment: PhishingAssessment = .clean,
         choose: @escaping @MainActor (ChooserWindowController, MailtoDestination) -> Void,
         closed: @escaping @MainActor (ChooserWindowController) -> Void
     ) {
@@ -190,6 +203,7 @@ final class ChooserWindowController: NSWindowController {
             header: header,
             sourceApp: sourceApp,
             issues: [],
+            guardAssessment: guardAssessment,
             showSettingsButton: false,
             settings: {},
             selectIndex: { controller, index in
@@ -200,12 +214,19 @@ final class ChooserWindowController: NSWindowController {
         )
     }
 
+    func appendGuardSignals(_ signals: [PhishingSignal]) {
+        guard !signals.isEmpty else { return }
+        chooserView.appendGuardSignals(signals)
+        syncWindowSizePreservingOrigin()
+    }
+
     private func configure(
         title: String,
         rows: [ChooserRowItem],
         header: HeaderDisplay,
         sourceApp: SourceApp?,
         issues: [String],
+        guardAssessment: PhishingAssessment,
         showSettingsButton: Bool,
         settings: @escaping @MainActor () -> Void,
         selectIndex: @escaping @MainActor (ChooserWindowController, Int) -> Void,
@@ -215,6 +236,7 @@ final class ChooserWindowController: NSWindowController {
         isLaunching = false
         isShowingSettings = false
         isPresented = true
+        currentRowCount = rows.count
         self.settings = settings
         self.selectIndex = selectIndex
         self.closed = closed
@@ -225,6 +247,7 @@ final class ChooserWindowController: NSWindowController {
             header: header,
             sourceApp: sourceApp,
             issues: issues,
+            guardAssessment: guardAssessment,
             showSettingsButton: showSettingsButton
         )
 
@@ -235,6 +258,23 @@ final class ChooserWindowController: NSWindowController {
             lastContentSize = newSize
         }
         updateFrameNearPointer(sizeChanged: sizeChanged)
+    }
+
+    private func syncWindowSizePreservingOrigin() {
+        guard let window else { return }
+        let newSize = chooserView.contentSize(forRowCount: currentRowCount)
+        guard newSize != lastContentSize else { return }
+        let oldFrame = window.frame
+        let heightDelta = newSize.height - oldFrame.height
+        let updatedFrame = NSRect(
+            x: oldFrame.origin.x,
+            y: oldFrame.origin.y - heightDelta,
+            width: newSize.width,
+            height: newSize.height
+        )
+        lastContentSize = newSize
+        window.setFrame(updatedFrame, display: true)
+        window.invalidateShadow()
     }
 
     func present() {
@@ -379,21 +419,25 @@ final class ChooserView: NSViewController {
     private let selectIndex: @MainActor (Int) -> Void
     private let settings: @MainActor () -> Void
     var dismissWindow: (@MainActor () -> Void)?
+    var onPreferredSizeChanged: (@MainActor () -> Void)?
     private var keyMonitor: Any?
     private var rowPool: [ChooserRowButton] = []
     private var activeRows: [ChooserRowButton] = []
     private var activeWidthConstraints: [ObjectIdentifier: NSLayoutConstraint] = [:]
-    private var selectedIndex = 0
+    private var selectedIndex: Int? = 0
+    private var pendingDangerConfirmIndex: Int? = nil
     private var hasCopiedFeedback = false
 
     private var hasConfiguredHeader = false
     private var lastHeader: HeaderDisplay?
     private var lastSourceApp: SourceApp?
     private var lastIssues: [String]?
+    private var lastGuardAssessment: PhishingAssessment = .clean
     private var lastShowSettingsButton: Bool?
     private var cachedHeaderHeight: CGFloat = 52
 
     private let headerContainer = NSView()
+    private let guardAccentBar = NSView()
     private let headerStack = NSStackView()
     private let sourceRow = NSStackView()
     private let sourceIconView = NSImageView()
@@ -403,8 +447,15 @@ final class ChooserView: NSViewController {
     private let detailLabel = NSTextField(labelWithString: "")
     private let queryChip = NSView()
     private let queryChipLabel = NSTextField(labelWithString: "")
+    private let badgesRow = NSStackView()
     private let safeLinkPill = NSView()
     private let safeLinkLabel = NSTextField(labelWithString: "wrapped by Safe Links")
+    private let guardInfoChip = NSView()
+    private let guardInfoLabel = NSTextField(labelWithString: "")
+    private let guardBanner = NSView()
+    private let guardBannerStack = NSStackView()
+    private let guardReasonLabel = NSTextField(wrappingLabelWithString: "")
+    private let guardConfirmLabel = NSTextField(labelWithString: "")
     private let warningBanner = NSView()
     private let warningLabel = NSTextField(wrappingLabelWithString: "")
 
@@ -439,6 +490,7 @@ final class ChooserView: NSViewController {
         header: HeaderDisplay,
         sourceApp: SourceApp?,
         issues: [String],
+        guardAssessment: PhishingAssessment,
         showSettingsButton: Bool,
         settings: @escaping @MainActor () -> Void,
         selectIndex: @escaping @MainActor (Int) -> Void
@@ -460,6 +512,13 @@ final class ChooserView: NSViewController {
         headerContainer.identifier = NSUserInterfaceItemIdentifier("chooser-header")
         headerContainer.translatesAutoresizingMaskIntoConstraints = false
         background.addSubview(headerContainer)
+
+        // Top guard accent bar (hidden for clean/info, amber for warn, red for danger)
+        guardAccentBar.wantsLayer = true
+        guardAccentBar.identifier = NSUserInterfaceItemIdentifier("header-guard-accent")
+        guardAccentBar.translatesAutoresizingMaskIntoConstraints = false
+        guardAccentBar.isHidden = true
+        headerContainer.addSubview(guardAccentBar)
 
         headerStack.orientation = .vertical
         headerStack.alignment = .leading
@@ -561,6 +620,14 @@ final class ChooserView: NSViewController {
         detailLabel.isHidden = true
         queryChip.isHidden = true
 
+        // Badges row (Safe Link pill + subtle grey info chip such as "first visit")
+        badgesRow.orientation = .horizontal
+        badgesRow.alignment = .centerY
+        badgesRow.spacing = 6
+        badgesRow.detachesHiddenViews = true
+        badgesRow.identifier = NSUserInterfaceItemIdentifier("header-badges-row")
+        badgesRow.translatesAutoresizingMaskIntoConstraints = false
+
         // Safe Link pill ("wrapped by Safe Links")
         safeLinkPill.wantsLayer = true
         safeLinkPill.layer?.cornerRadius = 5
@@ -576,7 +643,65 @@ final class ChooserView: NSViewController {
         safeLinkPill.addSubview(safeLinkLabel)
         safeLinkPill.isHidden = true
 
-        // Warning banner under header content
+        // Subtle grey info chip ("first visit")
+        guardInfoChip.wantsLayer = true
+        guardInfoChip.layer?.cornerRadius = 5
+        guardInfoChip.layer?.backgroundColor = NSColor(calibratedWhite: 1, alpha: 0.10).cgColor
+        guardInfoChip.identifier = NSUserInterfaceItemIdentifier("header-guard-info-chip")
+        guardInfoChip.translatesAutoresizingMaskIntoConstraints = false
+
+        guardInfoLabel.font = .systemFont(ofSize: 10.5, weight: .medium)
+        guardInfoLabel.textColor = NSColor(calibratedWhite: 0.74, alpha: 1)
+        guardInfoLabel.alignment = .left
+        guardInfoLabel.maximumNumberOfLines = 1
+        guardInfoLabel.lineBreakMode = .byTruncatingTail
+        guardInfoLabel.identifier = NSUserInterfaceItemIdentifier("header-guard-info-label")
+        guardInfoLabel.translatesAutoresizingMaskIntoConstraints = false
+        guardInfoChip.addSubview(guardInfoLabel)
+        guardInfoChip.isHidden = true
+
+        badgesRow.addArrangedSubview(safeLinkPill)
+        badgesRow.addArrangedSubview(guardInfoChip)
+        badgesRow.isHidden = true
+
+        // Phishing guard warn/danger banner
+        guardBanner.wantsLayer = true
+        guardBanner.layer?.cornerRadius = 6
+        guardBanner.identifier = NSUserInterfaceItemIdentifier("header-guard-banner")
+        guardBanner.translatesAutoresizingMaskIntoConstraints = false
+
+        guardBannerStack.orientation = .vertical
+        guardBannerStack.alignment = .leading
+        guardBannerStack.spacing = 3
+        guardBannerStack.detachesHiddenViews = true
+        guardBannerStack.translatesAutoresizingMaskIntoConstraints = false
+        guardBanner.addSubview(guardBannerStack)
+
+        guardReasonLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
+        guardReasonLabel.alignment = .left
+        guardReasonLabel.lineBreakMode = .byTruncatingTail
+        guardReasonLabel.maximumNumberOfLines = 2
+        guardReasonLabel.cell?.wraps = true
+        guardReasonLabel.cell?.usesSingleLineMode = false
+        guardReasonLabel.cell?.truncatesLastVisibleLine = true
+        guardReasonLabel.preferredMaxLayoutWidth = Self.warningContentWidth
+        guardReasonLabel.identifier = NSUserInterfaceItemIdentifier("header-guard-reason")
+        guardReasonLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        guardConfirmLabel.font = .systemFont(ofSize: 11.5, weight: .semibold)
+        guardConfirmLabel.textColor = NSColor(calibratedRed: 1.0, green: 0.90, blue: 0.60, alpha: 1)
+        guardConfirmLabel.alignment = .left
+        guardConfirmLabel.maximumNumberOfLines = 1
+        guardConfirmLabel.lineBreakMode = .byTruncatingTail
+        guardConfirmLabel.identifier = NSUserInterfaceItemIdentifier("header-guard-confirm")
+        guardConfirmLabel.translatesAutoresizingMaskIntoConstraints = false
+        guardConfirmLabel.isHidden = true
+
+        guardBannerStack.addArrangedSubview(guardReasonLabel)
+        guardBannerStack.addArrangedSubview(guardConfirmLabel)
+        guardBanner.isHidden = true
+
+        // Warning banner under header content (for routing/profile issues)
         warningBanner.wantsLayer = true
         warningBanner.layer?.cornerRadius = 6
         warningBanner.layer?.backgroundColor = NSColor.systemYellow.withAlphaComponent(0.12).cgColor
@@ -600,12 +725,14 @@ final class ChooserView: NSViewController {
         headerStack.addArrangedSubview(sourceRow)
         headerStack.addArrangedSubview(primaryLabel)
         headerStack.addArrangedSubview(detailRow)
-        headerStack.addArrangedSubview(safeLinkPill)
+        headerStack.addArrangedSubview(badgesRow)
+        headerStack.addArrangedSubview(guardBanner)
         headerStack.addArrangedSubview(warningBanner)
         headerStack.setCustomSpacing(4, after: sourceRow)
         headerStack.setCustomSpacing(2, after: primaryLabel)
         headerStack.setCustomSpacing(6, after: detailRow)
-        headerStack.setCustomSpacing(6, after: safeLinkPill)
+        headerStack.setCustomSpacing(6, after: badgesRow)
+        headerStack.setCustomSpacing(6, after: guardBanner)
 
         headerContainer.addSubview(settingsButton)
 
@@ -648,6 +775,11 @@ final class ChooserView: NSViewController {
             headerContainer.leadingAnchor.constraint(equalTo: background.leadingAnchor),
             headerContainer.trailingAnchor.constraint(equalTo: background.trailingAnchor),
 
+            guardAccentBar.topAnchor.constraint(equalTo: headerContainer.topAnchor),
+            guardAccentBar.leadingAnchor.constraint(equalTo: headerContainer.leadingAnchor),
+            guardAccentBar.trailingAnchor.constraint(equalTo: headerContainer.trailingAnchor),
+            guardAccentBar.heightAnchor.constraint(equalToConstant: 3),
+
             headerStack.topAnchor.constraint(equalTo: headerContainer.topAnchor, constant: Self.headerTopPadding),
             headerStack.leadingAnchor.constraint(equalTo: headerContainer.leadingAnchor, constant: Self.headerHorizontalInset),
             headerStack.trailingAnchor.constraint(equalTo: headerContainer.trailingAnchor, constant: -Self.headerHorizontalInset),
@@ -663,10 +795,22 @@ final class ChooserView: NSViewController {
             queryChipLabel.topAnchor.constraint(equalTo: queryChip.topAnchor, constant: 1.5),
             queryChipLabel.bottomAnchor.constraint(equalTo: queryChip.bottomAnchor, constant: -1.5),
 
+            badgesRow.widthAnchor.constraint(lessThanOrEqualTo: headerStack.widthAnchor),
             safeLinkLabel.leadingAnchor.constraint(equalTo: safeLinkPill.leadingAnchor, constant: 7),
             safeLinkLabel.trailingAnchor.constraint(equalTo: safeLinkPill.trailingAnchor, constant: -7),
             safeLinkLabel.topAnchor.constraint(equalTo: safeLinkPill.topAnchor, constant: 2),
             safeLinkLabel.bottomAnchor.constraint(equalTo: safeLinkPill.bottomAnchor, constant: -2),
+
+            guardInfoLabel.leadingAnchor.constraint(equalTo: guardInfoChip.leadingAnchor, constant: 7),
+            guardInfoLabel.trailingAnchor.constraint(equalTo: guardInfoChip.trailingAnchor, constant: -7),
+            guardInfoLabel.topAnchor.constraint(equalTo: guardInfoChip.topAnchor, constant: 2),
+            guardInfoLabel.bottomAnchor.constraint(equalTo: guardInfoChip.bottomAnchor, constant: -2),
+
+            guardBanner.widthAnchor.constraint(equalTo: headerStack.widthAnchor),
+            guardBannerStack.leadingAnchor.constraint(equalTo: guardBanner.leadingAnchor, constant: 8),
+            guardBannerStack.trailingAnchor.constraint(equalTo: guardBanner.trailingAnchor, constant: -8),
+            guardBannerStack.topAnchor.constraint(equalTo: guardBanner.topAnchor, constant: 5),
+            guardBannerStack.bottomAnchor.constraint(equalTo: guardBanner.bottomAnchor, constant: -5),
 
             warningBanner.widthAnchor.constraint(equalTo: headerStack.widthAnchor),
             warningLabel.leadingAnchor.constraint(equalTo: warningBanner.leadingAnchor, constant: 8),
@@ -691,7 +835,7 @@ final class ChooserView: NSViewController {
             list.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor)
         ])
 
-        configure(rows: rows, header: header, sourceApp: sourceApp, issues: issues, showSettingsButton: showSettingsButton)
+        configure(rows: rows, header: header, sourceApp: sourceApp, issues: issues, guardAssessment: guardAssessment, showSettingsButton: showSettingsButton)
     }
 
     required init?(coder: NSCoder) { nil }
@@ -706,15 +850,20 @@ final class ChooserView: NSViewController {
         header: HeaderDisplay,
         sourceApp: SourceApp?,
         issues: [String],
+        guardAssessment: PhishingAssessment,
         showSettingsButton: Bool
     ) {
-        updateHeader(header, sourceApp: sourceApp, issues: issues, showSettingsButton: showSettingsButton)
+        pendingDangerConfirmIndex = nil
+        updateHeader(header, sourceApp: sourceApp, issues: issues, guardAssessment: guardAssessment, showSettingsButton: showSettingsButton)
         scroll.hasVerticalScroller = rows.count > 7
-        selectedIndex = 0
+        let isDanger = guardAssessment.level == .danger
+        selectedIndex = isDanger ? nil : 0
 
         if !hasCopiedFeedback && rows == rowItems && activeRows.count == rows.count {
             for (index, row) in activeRows.enumerated() {
-                row.isSelectedRow = index == 0
+                row.isDangerMode = isDanger
+                row.isDangerArmed = false
+                row.isSelectedRow = selectedIndex == index
             }
             resetScrollToTop()
             return
@@ -746,15 +895,41 @@ final class ChooserView: NSViewController {
             let row = activeRows[index]
             row.tag = index
             row.configure(item: item, shortcut: index < 9 ? index + 1 : nil)
-            row.isSelectedRow = index == 0
+            row.isDangerMode = isDanger
+            row.isDangerArmed = false
+            row.isSelectedRow = selectedIndex == index
         }
         resetScrollToTop()
+    }
+
+    func appendGuardSignals(_ signals: [PhishingSignal]) {
+        guard let header = lastHeader else { return }
+        let merged = lastGuardAssessment.merging(signals)
+        guard merged != lastGuardAssessment else { return }
+        updateHeader(
+            header,
+            sourceApp: lastSourceApp,
+            issues: lastIssues ?? [],
+            guardAssessment: merged,
+            showSettingsButton: lastShowSettingsButton ?? true
+        )
+        let isDanger = merged.level == .danger
+        if isDanger {
+            selectedIndex = nil
+            pendingDangerConfirmIndex = nil
+            for row in activeRows {
+                row.isDangerMode = true
+                row.isDangerArmed = false
+                row.isSelectedRow = false
+            }
+        }
     }
 
     private func updateHeader(
         _ header: HeaderDisplay,
         sourceApp: SourceApp?,
         issues: [String],
+        guardAssessment: PhishingAssessment,
         showSettingsButton: Bool
     ) {
         let isFirst = !hasConfiguredHeader
@@ -762,8 +937,9 @@ final class ChooserView: NSViewController {
         let sourceChanged = isFirst || lastSourceApp != sourceApp
         let headerChanged = isFirst || lastHeader != header
         let issuesChanged = isFirst || lastIssues != issues
+        let guardChanged = isFirst || lastGuardAssessment != guardAssessment || !guardConfirmLabel.isHidden
 
-        guard settingsChanged || sourceChanged || headerChanged || issuesChanged else {
+        guard settingsChanged || sourceChanged || headerChanged || issuesChanged || guardChanged else {
             return
         }
 
@@ -773,6 +949,10 @@ final class ChooserView: NSViewController {
         let prevWrapped = lastHeader?.isWrapped ?? false
         let prevHadIssues = !(lastIssues?.isEmpty ?? true)
         let prevPrimaryKind = lastHeader?.primary.isHostStyle
+        let prevGuardLevel = lastGuardAssessment.level
+        let prevHadInfoChip = !guardInfoChip.isHidden
+        let prevHadGuardBanner = !guardBanner.isHidden
+        let prevHadConfirm = !guardConfirmLabel.isHidden
 
         hasConfiguredHeader = true
 
@@ -802,13 +982,6 @@ final class ChooserView: NSViewController {
 
         if headerChanged {
             lastHeader = header
-            headerContainer.toolTip = header.tooltip
-            primaryLabel.toolTip = header.tooltip
-            detailRow.toolTip = header.tooltip
-            detailLabel.toolTip = header.tooltip
-            queryChip.toolTip = header.tooltip
-            safeLinkPill.toolTip = header.tooltip
-
             Self.applyPrimaryHeader(header.primary, to: primaryLabel)
 
             if let detail = header.detail {
@@ -831,6 +1004,28 @@ final class ChooserView: NSViewController {
             safeLinkPill.isHidden = !header.isWrapped
         }
 
+        if headerChanged || guardChanged {
+            let fullTooltip: String
+            if let guardTip = guardAssessment.allReasonsTooltip {
+                fullTooltip = header.tooltip + "\n" + guardTip
+            } else {
+                fullTooltip = header.tooltip
+            }
+            headerContainer.toolTip = fullTooltip
+            primaryLabel.toolTip = fullTooltip
+            detailRow.toolTip = fullTooltip
+            detailLabel.toolTip = fullTooltip
+            queryChip.toolTip = fullTooltip
+            safeLinkPill.toolTip = fullTooltip
+        }
+
+        if guardChanged {
+            lastGuardAssessment = guardAssessment
+            applyGuardAppearance(guardAssessment)
+        }
+
+        badgesRow.isHidden = safeLinkPill.isHidden && guardInfoChip.isHidden
+
         if issuesChanged {
             lastIssues = issues
             if issues.isEmpty {
@@ -852,10 +1047,98 @@ final class ChooserView: NSViewController {
             || prevHadIssues != !issues.isEmpty
             || (issuesChanged && !issues.isEmpty)
             || prevPrimaryKind != header.primary.isHostStyle
+            || prevGuardLevel != guardAssessment.level
+            || prevHadInfoChip != !guardInfoChip.isHidden
+            || prevHadGuardBanner != !guardBanner.isHidden
+            || (guardChanged && !guardBanner.isHidden)
+            || prevHadConfirm != !guardConfirmLabel.isHidden
 
         if heightCouldChange {
             primaryLabel.invalidateIntrinsicContentSize()
             cachedHeaderHeight = ceil(headerContainer.fittingSize.height)
+        }
+    }
+
+    private func applyGuardAppearance(_ assessment: PhishingAssessment) {
+        guardConfirmLabel.isHidden = true
+        guardConfirmLabel.stringValue = ""
+
+        switch assessment.level {
+        case .none:
+            guardAccentBar.isHidden = true
+            headerContainer.layer?.backgroundColor = NSColor(calibratedWhite: 1, alpha: 0.03).cgColor
+            divider.layer?.backgroundColor = NSColor(calibratedWhite: 1, alpha: 0.10).cgColor
+            guardInfoChip.isHidden = true
+            guardInfoLabel.stringValue = ""
+            guardInfoChip.toolTip = nil
+            guardBanner.isHidden = true
+            guardReasonLabel.stringValue = ""
+            guardBanner.toolTip = nil
+
+        case .info:
+            guardAccentBar.isHidden = true
+            headerContainer.layer?.backgroundColor = NSColor(calibratedWhite: 1, alpha: 0.03).cgColor
+            divider.layer?.backgroundColor = NSColor(calibratedWhite: 1, alpha: 0.10).cgColor
+            if let chipText = assessment.infoChipText {
+                guardInfoChip.isHidden = false
+                guardInfoLabel.stringValue = chipText
+                guardInfoChip.toolTip = assessment.allReasonsTooltip
+            } else {
+                guardInfoChip.isHidden = true
+                guardInfoLabel.stringValue = ""
+                guardInfoChip.toolTip = nil
+            }
+            guardBanner.isHidden = true
+            guardReasonLabel.stringValue = ""
+            guardBanner.toolTip = nil
+
+        case .warn:
+            guardAccentBar.isHidden = false
+            guardAccentBar.layer?.backgroundColor = NSColor(calibratedRed: 0.96, green: 0.66, blue: 0.16, alpha: 0.95).cgColor
+            headerContainer.layer?.backgroundColor = NSColor(calibratedRed: 0.96, green: 0.66, blue: 0.16, alpha: 0.10).cgColor
+            divider.layer?.backgroundColor = NSColor(calibratedRed: 0.96, green: 0.66, blue: 0.16, alpha: 0.30).cgColor
+
+            if assessment.hasFirstVisit {
+                guardInfoChip.isHidden = false
+                guardInfoLabel.stringValue = "first visit"
+                guardInfoChip.toolTip = assessment.allReasonsTooltip
+            } else {
+                guardInfoChip.isHidden = true
+                guardInfoLabel.stringValue = ""
+                guardInfoChip.toolTip = nil
+            }
+
+            guardBanner.isHidden = false
+            guardBanner.layer?.backgroundColor = NSColor(calibratedRed: 0.96, green: 0.66, blue: 0.16, alpha: 0.16).cgColor
+            guardBanner.layer?.borderWidth = 0.5
+            guardBanner.layer?.borderColor = NSColor(calibratedRed: 0.96, green: 0.66, blue: 0.16, alpha: 0.35).cgColor
+            guardReasonLabel.textColor = NSColor(calibratedRed: 1.0, green: 0.83, blue: 0.44, alpha: 1)
+            guardReasonLabel.stringValue = "⚠ " + assessment.bannerReasons.joined(separator: " · ")
+            guardBanner.toolTip = assessment.allReasonsTooltip
+
+        case .danger:
+            guardAccentBar.isHidden = false
+            guardAccentBar.layer?.backgroundColor = NSColor(calibratedRed: 0.95, green: 0.26, blue: 0.26, alpha: 1).cgColor
+            headerContainer.layer?.backgroundColor = NSColor(calibratedRed: 0.72, green: 0.12, blue: 0.14, alpha: 0.44).cgColor
+            divider.layer?.backgroundColor = NSColor(calibratedRed: 0.96, green: 0.32, blue: 0.32, alpha: 0.48).cgColor
+
+            if assessment.hasFirstVisit {
+                guardInfoChip.isHidden = false
+                guardInfoLabel.stringValue = "first visit"
+                guardInfoChip.toolTip = assessment.allReasonsTooltip
+            } else {
+                guardInfoChip.isHidden = true
+                guardInfoLabel.stringValue = ""
+                guardInfoChip.toolTip = nil
+            }
+
+            guardBanner.isHidden = false
+            guardBanner.layer?.backgroundColor = NSColor(calibratedRed: 0.95, green: 0.22, blue: 0.22, alpha: 0.24).cgColor
+            guardBanner.layer?.borderWidth = 1
+            guardBanner.layer?.borderColor = NSColor(calibratedRed: 1.0, green: 0.45, blue: 0.45, alpha: 0.48).cgColor
+            guardReasonLabel.textColor = NSColor(calibratedRed: 1.0, green: 0.88, blue: 0.88, alpha: 1)
+            guardReasonLabel.stringValue = "⚠ " + assessment.bannerReasons.joined(separator: " · ")
+            guardBanner.toolTip = assessment.allReasonsTooltip
         }
     }
 
@@ -948,6 +1231,9 @@ final class ChooserView: NSViewController {
         row.action = #selector(selectRow(_:))
         row.onHover = { [weak self, weak row] in
             guard let self, let row, let index = self.activeRows.firstIndex(where: { $0 === row }) else { return }
+            if self.lastGuardAssessment.level == .danger {
+                return
+            }
             self.updateSelection(to: index)
         }
         return row
@@ -959,6 +1245,7 @@ final class ChooserView: NSViewController {
     }
 
     func handleKeyDown(keyCode: UInt16, characters: String?) -> Bool {
+        let isDanger = lastGuardAssessment.level == .danger
         switch keyCode {
         case 53: // Escape
             if let dismissWindow {
@@ -968,24 +1255,53 @@ final class ChooserView: NSViewController {
             }
             return true
         case 36, 76: // Return, Keypad Enter
+            if isDanger { return true }
             activateSelectedRow()
             return true
         case 125: // Down arrow
-            if rowCount > 0 { updateSelection(to: (selectedIndex + 1) % rowCount) }
+            if isDanger { return true }
+            if rowCount > 0 { updateSelection(to: ((selectedIndex ?? -1) + 1) % rowCount) }
             return true
         case 126: // Up arrow
-            if rowCount > 0 { updateSelection(to: (selectedIndex - 1 + rowCount) % rowCount) }
+            if isDanger { return true }
+            if rowCount > 0 { updateSelection(to: ((selectedIndex ?? 0) - 1 + rowCount) % rowCount) }
             return true
         default:
             if let text = characters, let number = Int(text), (1...min(9, rowCount)).contains(number) {
-                activateRow(at: number - 1)
+                let targetIndex = number - 1
+                if isDanger {
+                    if pendingDangerConfirmIndex == targetIndex {
+                        pendingDangerConfirmIndex = nil
+                        activateRow(at: targetIndex)
+                    } else {
+                        armDangerConfirm(forRowIndex: targetIndex, number: number)
+                    }
+                    return true
+                }
+                activateRow(at: targetIndex)
                 return true
             }
             return false
         }
     }
 
+    private func armDangerConfirm(forRowIndex index: Int, number: Int) {
+        guard activeRows.indices.contains(index) else { return }
+        pendingDangerConfirmIndex = index
+        for (i, item) in activeRows.enumerated() {
+            item.isDangerArmed = (i == index)
+        }
+        let wasHidden = guardConfirmLabel.isHidden
+        guardConfirmLabel.stringValue = "press \(number) again to open anyway"
+        guardConfirmLabel.isHidden = false
+        if wasHidden {
+            cachedHeaderHeight = ceil(headerContainer.fittingSize.height)
+            onPreferredSizeChanged?()
+        }
+    }
+
     func activateSelectedRow() {
+        guard lastGuardAssessment.level != .danger, let selectedIndex else { return }
         activateRow(at: selectedIndex)
     }
 
@@ -1025,6 +1341,9 @@ private final class ChooserRowButton: NSButton {
     }
 
     var isSelectedRow = false { didSet { updateBackground() } }
+    var isDangerMode = false { didSet { if !isDangerMode { isHovered = false }; updateBackground() } }
+    var isDangerArmed = false { didSet { updateBackground() } }
+    private var isHovered = false { didSet { updateBackground() } }
     var onHover: (() -> Void)?
 
     private var mode: Mode = .none
@@ -1308,12 +1627,23 @@ private final class ChooserRowButton: NSButton {
         addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self))
     }
 
-    override func mouseEntered(with event: NSEvent) { onHover?() }
+    override func mouseEntered(with event: NSEvent) {
+        if isDangerMode { isHovered = true }
+        onHover?()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        if isHovered { isHovered = false }
+    }
 
     private func updateBackground() {
-        if isSelectedRow {
+        if isDangerArmed {
+            layer?.backgroundColor = NSColor(calibratedRed: 0.78, green: 0.16, blue: 0.18, alpha: 0.85).cgColor
+        } else if isSelectedRow {
             layer?.backgroundColor = NSColor(calibratedRed: 0.12, green: 0.35, blue: 0.83, alpha: 1).cgColor
-        } else if isSuggested {
+        } else if isDangerMode && isHovered {
+            layer?.backgroundColor = NSColor(calibratedWhite: 1, alpha: 0.08).cgColor
+        } else if isSuggested && !isDangerMode {
             layer?.backgroundColor = NSColor(calibratedRed: 0.12, green: 0.35, blue: 0.83, alpha: 0.28).cgColor
         } else {
             layer?.backgroundColor = NSColor.clear.cgColor
