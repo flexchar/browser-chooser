@@ -6,14 +6,14 @@
 	<string>local.browser-chooser</string>
 	<key>ProgramArguments</key>
 	<array>
-		<string>/usr/bin/open</string>
-		<string>-g</string>
-		<string>-b</string>
-		<string>dk.lvc.browserchooser</string>
-		<string>--args</string>
+		<string>/Applications/Browser Chooser.app/Contents/MacOS/BrowserChooser</string>
 		<string>--background</string>
 	</array>
 	<key>RunAtLoad</key>
 	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ProcessType</key>
+	<string>Interactive</string>
 </dict>
 </plist>
