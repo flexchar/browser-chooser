@@ -51,6 +51,214 @@ final class BrowserChooserTests: XCTestCase {
         XCTAssertNil(SafeLinkRouting.destination(for: insecure.url!))
     }
 
+    private func teamsSafeLink(
+        queryItems: [URLQueryItem],
+        host: String = "teams.public.onecdn.static.microsoft",
+        path: String = "/evergreen-assets/safelinks/2/atp-safelinks.html"
+    ) -> URL {
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = host
+        components.path = path
+        components.queryItems = queryItems
+        return components.url!
+    }
+
+    func testTeamsSafeLinkUnwrapsURLParamLegacyHostAndRealisticPayload() {
+        let target = "https://photos.app.goo.gl/2zfZd5aoWS18DRdu8"
+        let pcPayload = Data(#"{"isExternal":false,"isTelemetryEnabled":false}"#.utf8).base64EncodedString()
+        let realistic = teamsSafeLink(queryItems: [
+            URLQueryItem(name: "url", value: target),
+            URLQueryItem(name: "locale", value: "en-us"),
+            URLQueryItem(name: "dest", value: "https://eur01.safelinks.protection.outlook.com/GetUrlReputation"),
+            URLQueryItem(name: "pc", value: pcPayload),
+            URLQueryItem(name: "bg", value: "#f0f0f0"),
+            URLQueryItem(name: "fg", value: "#242424"),
+            URLQueryItem(name: "fg2", value: "#9092c1")
+        ])
+
+        let unwrapped = SafeLinkRouting.destination(for: realistic)
+        XCTAssertEqual(unwrapped?.url.absoluteString, target)
+        XCTAssertEqual(unwrapped?.isSafeLink, true)
+
+        let legacy = teamsSafeLink(
+            queryItems: [URLQueryItem(name: "url", value: "https://admin.shopify.com/store/demo/orders?x=1&y=2")],
+            host: "statics.teams.cdn.office.net",
+            path: "/evergreen-assets/safelinks/1/atp-safelinks.html"
+        )
+        let legacyUnwrapped = SafeLinkRouting.destination(for: legacy)
+        XCTAssertEqual(legacyUnwrapped?.url.absoluteString, "https://admin.shopify.com/store/demo/orders?x=1&y=2")
+        XCTAssertEqual(legacyUnwrapped?.isSafeLink, true)
+
+        // Browser still opens the original Teams wrapper URL
+        let request = BrowserLaunchRequest(url: realistic, profile: BrowserProfile(browser: .chrome, directory: "Default", name: "Work"))
+        XCTAssertEqual(request.arguments.last, realistic.absoluteString)
+    }
+
+    func testTeamsSafeLinkUnwrapsUParamBase64JSONAndFallbackParams() {
+        let target = "https://photos.app.goo.gl/2zfZd5aoWS18DRdu8"
+
+        // Plain URL in `u` param
+        let plainU = teamsSafeLink(queryItems: [
+            URLQueryItem(name: "u", value: target),
+            URLQueryItem(name: "bg", value: "#f0f0f0")
+        ])
+        XCTAssertEqual(SafeLinkRouting.destination(for: plainU)?.url.absoluteString, target)
+        XCTAssertEqual(SafeLinkRouting.destination(for: plainU)?.isSafeLink, true)
+
+        // Standard base64 JSON in `u` param (matching ...mZhbHNlfQ== -> ...false})
+        let jsonData = Data(#"{"url":"https://photos.app.goo.gl/2zfZd5aoWS18DRdu8","isTelemetry":false}"#.utf8)
+        let base64JSON = jsonData.base64EncodedString()
+        XCTAssertTrue(base64JSON.hasSuffix("mZhbHNlfQ==") || base64JSON.contains("ZmFsc2V9") || base64JSON.hasSuffix("fQ=="))
+        let uBase64JSON = teamsSafeLink(queryItems: [
+            URLQueryItem(name: "u", value: base64JSON),
+            URLQueryItem(name: "bg", value: "#f0f0f0"),
+            URLQueryItem(name: "fg", value: "#242424"),
+            URLQueryItem(name: "fg2", value: "#9092c1")
+        ])
+        XCTAssertEqual(SafeLinkRouting.destination(for: uBase64JSON)?.url.absoluteString, target)
+        XCTAssertEqual(SafeLinkRouting.destination(for: uBase64JSON)?.isSafeLink, true)
+
+        // Base64url (unpadded, - and _) JSON in `url` param
+        let base64URLJSON = Data(#"{"targetUrl":"https://work.example.com/a/b?x=1&y=2","checked":false}"#.utf8)
+            .base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        let urlBase64URL = teamsSafeLink(queryItems: [URLQueryItem(name: "url", value: base64URLJSON)])
+        XCTAssertEqual(SafeLinkRouting.destination(for: urlBase64URL)?.url.absoluteString, "https://work.example.com/a/b?x=1&y=2")
+        XCTAssertEqual(SafeLinkRouting.destination(for: urlBase64URL)?.isSafeLink, true)
+
+        // Base64url raw URL in `u` param
+        let rawBase64URL = Data(target.utf8)
+            .base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        let uRawBase64 = teamsSafeLink(queryItems: [URLQueryItem(name: "u", value: rawBase64URL)])
+        XCTAssertEqual(SafeLinkRouting.destination(for: uRawBase64)?.url.absoluteString, target)
+        XCTAssertEqual(SafeLinkRouting.destination(for: uRawBase64)?.isSafeLink, true)
+
+        // Fallback scan: URL or base64 JSON in another parameter name
+        let fallbackPlain = teamsSafeLink(queryItems: [
+            URLQueryItem(name: "locale", value: "en-us"),
+            URLQueryItem(name: "target", value: target)
+        ])
+        XCTAssertEqual(SafeLinkRouting.destination(for: fallbackPlain)?.url.absoluteString, target)
+        XCTAssertEqual(SafeLinkRouting.destination(for: fallbackPlain)?.isSafeLink, true)
+
+        let fallbackJSON = teamsSafeLink(queryItems: [
+            URLQueryItem(name: "locale", value: "en-us"),
+            URLQueryItem(name: "payload", value: base64JSON)
+        ])
+        XCTAssertEqual(SafeLinkRouting.destination(for: fallbackJSON)?.url.absoluteString, target)
+        XCTAssertEqual(SafeLinkRouting.destination(for: fallbackJSON)?.isSafeLink, true)
+    }
+
+    func testTeamsSafeLinkRejectsMalformedAndLeavesNonSafeLinkStaticURLsAlone() {
+        let target = "https://photos.app.goo.gl/2zfZd5aoWS18DRdu8"
+
+        // Malformed Teams Safe Links return nil (chooser shows wrapper)
+        let missingDestination = teamsSafeLink(queryItems: [
+            URLQueryItem(name: "bg", value: "#f0f0f0"),
+            URLQueryItem(name: "fg", value: "#242424"),
+            URLQueryItem(name: "fg2", value: "#9092c1")
+        ])
+        XCTAssertNil(SafeLinkRouting.destination(for: missingDestination))
+
+        let emptyURL = teamsSafeLink(queryItems: [URLQueryItem(name: "url", value: "")])
+        XCTAssertNil(SafeLinkRouting.destination(for: emptyURL))
+
+        let duplicateURL = teamsSafeLink(queryItems: [
+            URLQueryItem(name: "url", value: target),
+            URLQueryItem(name: "url", value: "https://other.example.com")
+        ])
+        XCTAssertNil(SafeLinkRouting.destination(for: duplicateURL))
+
+        let jsonWithoutURL = Data(#"{"isExternal":false}"#.utf8).base64EncodedString()
+        XCTAssertNil(SafeLinkRouting.destination(for: teamsSafeLink(queryItems: [URLQueryItem(name: "u", value: jsonWithoutURL)])))
+
+        // Reputation endpoint in `dest` without real destination must not be unwrapped
+        let destReputationOnly = teamsSafeLink(queryItems: [
+            URLQueryItem(name: "locale", value: "en-us"),
+            URLQueryItem(name: "dest", value: "https://eur01.safelinks.protection.outlook.com/GetUrlReputation")
+        ])
+        XCTAssertNil(SafeLinkRouting.destination(for: destReputationOnly))
+
+        let teamsReputationOnly = teamsSafeLink(queryItems: [
+            URLQueryItem(name: "locale", value: "en-us"),
+            URLQueryItem(name: "dest", value: "https://teams.microsoft.com/api/geturlreputationsitev2")
+        ])
+        XCTAssertNil(SafeLinkRouting.destination(for: teamsReputationOnly))
+
+        // Unsupported schemes, credentials, and nested Safe Links rejected
+        for badTarget in [
+            "ftp://example.com/file",
+            "file:///tmp/demo.html",
+            "https://user:pass@example.com/",
+            safeLink(target).absoluteString,
+            teamsSafeLink(queryItems: [URLQueryItem(name: "url", value: target)]).absoluteString
+        ] {
+            XCTAssertNil(SafeLinkRouting.destination(for: teamsSafeLink(queryItems: [URLQueryItem(name: "url", value: badTarget)])), badTarget)
+        }
+
+        // Non-HTTPS or non-443 Teams Safe Link rejected
+        var insecure = URLComponents(url: teamsSafeLink(queryItems: [URLQueryItem(name: "url", value: target)]), resolvingAgainstBaseURL: false)!
+        insecure.scheme = "http"
+        XCTAssertNil(SafeLinkRouting.destination(for: insecure.url!))
+
+        var wrongPort = URLComponents(url: teamsSafeLink(queryItems: [URLQueryItem(name: "url", value: target)]), resolvingAgainstBaseURL: false)!
+        wrongPort.port = 8443
+        XCTAssertNil(SafeLinkRouting.destination(for: wrongPort.url!))
+
+        // Ordinary `.static.microsoft` assets (not `/safelinks/` + `atp-safelinks.html`) pass through as normal URLs
+        let ordinaryAsset = URL(string: "https://res.public.onecdn.static.microsoft/assets/icon.png")!
+        XCTAssertEqual(SafeLinkRouting.destination(for: ordinaryAsset)?.url, ordinaryAsset)
+        XCTAssertEqual(SafeLinkRouting.destination(for: ordinaryAsset)?.isSafeLink, false)
+
+        // Spoofed hosts are not treated as Teams Safe Links
+        for spoofHost in ["teams.static.microsoft.evil.test", "notstatic.microsoft", "static.microsoft"] {
+            let spoof = teamsSafeLink(queryItems: [URLQueryItem(name: "url", value: target)], host: spoofHost)
+            XCTAssertEqual(SafeLinkRouting.destination(for: spoof)?.url, spoof, spoofHost)
+            XCTAssertEqual(SafeLinkRouting.destination(for: spoof)?.isSafeLink, false, spoofHost)
+        }
+    }
+
+    @MainActor func testTeamsSafeLinksRouteRulesHintsAndLaunchOriginalWrapper() throws {
+        let suite = "test.browserchooser.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = RoutingRuleStore(defaults: defaults)
+        try store.save([RoutingRule(host: "work.example.com", profileID: "safari:safari")])
+
+        let rave = BrowserProfile(browser: .chrome, directory: "Profile 8", name: "RAVE Yoga")
+        let safari = BrowserProfile(browser: .safari, directory: nil, name: "Safari")
+        var opened: [URL] = []
+        var fallbacks: [URL] = []
+        let app = AppDelegate(
+            ruleStore: store,
+            profileProvider: { ([rave, safari], []) },
+            browserOpener: { url, _, done in opened.append(url); done(.success(())) },
+            fallbackObserver: { url, _ in fallbacks.append(url) }
+        )
+
+        let ruled = teamsSafeLink(queryItems: [URLQueryItem(name: "url", value: "https://work.example.com/ticket/42")])
+        let hinted = teamsSafeLink(queryItems: [URLQueryItem(name: "url", value: "https://admin.shopify.com/store/demo/orders?x=1&y=2")])
+        let malformed = teamsSafeLink(queryItems: [URLQueryItem(name: "bg", value: "#f0f0f0")])
+
+        app.application(NSApplication.shared, open: [ruled, hinted, malformed])
+        XCTAssertEqual(opened, [ruled], "Rule matches embedded destination but launches original Teams wrapper")
+        XCTAssertEqual(fallbacks, [hinted, malformed])
+        XCTAssertEqual(ProfileHints.suggestedProfileID(for: hinted, profiles: [rave, safari]), "chrome:Profile 8")
+        XCTAssertNil(ProfileHints.suggestedProfileID(for: malformed, profiles: [rave, safari]))
+
+        // Wrapped Notion page opens in browser, not native Notion app
+        let wrappedNotion = teamsSafeLink(queryItems: [
+            URLQueryItem(name: "url", value: "https://app.notion.com/p/0123456789abcdef0123456789abcdef")
+        ])
+        XCTAssertFalse(DestinationPresentation.destinations(for: wrappedNotion, profiles: [safari], notionInstalled: true).contains(.notion))
+    }
+
     @MainActor func testSafeLinksRouteExistingRulesButLaunchOriginalURL() throws {
         let suite = "test.browserchooser.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
@@ -666,30 +874,124 @@ final class BrowserChooserTests: XCTestCase {
         )
     }
 
-    func testURLDisplayFormatterShowsPathQueryAndSafeLinkWrappedFlag() {
+    func testURLDisplayFormatterShowsRegistrableDomainFullHostPathQueryChipAndSafeLinkFlag() {
         let hostOnly = URLDisplayFormatter.header(for: URL(string: "https://example.com/")!)
         XCTAssertEqual(hostOnly.primary, .host(HostDisplayParts(prefix: "", registrableDomain: "example.com", suffix: "")))
+        XCTAssertEqual(hostOnly.primary.text, "example.com")
         XCTAssertNil(hostOnly.detail)
+        XCTAssertEqual(hostOnly.queryParamCount, 0)
+        XCTAssertNil(hostOnly.queryParamChipText)
         XCTAssertFalse(hostOnly.hasDetailLine)
         XCTAssertFalse(hostOnly.isWrapped)
 
+        // Subdomain-only URL shows registrable domain on line 1 and full host on line 2
+        let subdomainOnly = URLDisplayFormatter.header(for: URL(string: "https://admin.shopify.com/#top")!)
+        XCTAssertEqual(subdomainOnly.primary.text, "shopify.com")
+        XCTAssertEqual(subdomainOnly.detail, "admin.shopify.com")
+        XCTAssertEqual(subdomainOnly.queryParamCount, 0)
+        XCTAssertTrue(subdomainOnly.hasDetailLine)
+
+        // Path + query + fragment: never shows raw query or fragment; counts query params
         let withPath = URLDisplayFormatter.header(for: URL(string: "https://docs.example.com/guide/start?tab=mac&q=hello%20world#top")!)
         XCTAssertEqual(withPath.primary, .host(HostDisplayParts(prefix: "docs.", registrableDomain: "example.com", suffix: "")))
-        XCTAssertEqual(withPath.detail, "/guide/start?tab=mac&q=hello world#top")
+        XCTAssertEqual(withPath.primary.text, "example.com")
+        XCTAssertEqual(withPath.detail, "docs.example.com/guide/start")
+        XCTAssertEqual(withPath.queryParamCount, 2)
+        XCTAssertEqual(withPath.queryParamChipText, "+2 params")
         XCTAssertTrue(withPath.hasDetailLine)
         XCTAssertTrue(withPath.tooltip.contains("https://docs.example.com/guide/start?tab=mac&q=hello%20world#top"))
 
+        // Single query param uses singular "+1 param"
         let wrappedWithPath = URLDisplayFormatter.header(for: safeLink("https://docs.example.com/guide?id=1"))
-        XCTAssertEqual(wrappedWithPath.primary, .host(HostDisplayParts(prefix: "docs.", registrableDomain: "example.com", suffix: "")))
+        XCTAssertEqual(wrappedWithPath.primary.text, "example.com")
         XCTAssertTrue(wrappedWithPath.isWrapped)
-        XCTAssertEqual(wrappedWithPath.detail, "/guide?id=1")
+        XCTAssertEqual(wrappedWithPath.detail, "docs.example.com/guide")
+        XCTAssertEqual(wrappedWithPath.queryParamCount, 1)
+        XCTAssertEqual(wrappedWithPath.queryParamChipText, "+1 param")
         XCTAssertTrue(wrappedWithPath.tooltip.contains("https://docs.example.com/guide?id=1"))
         XCTAssertTrue(wrappedWithPath.tooltip.contains("safelinks.protection.outlook.com"))
 
+        // Teams Safe Link unwraps to registrable domain + full host/path
+        let teamsWrapped = URLDisplayFormatter.header(for: teamsSafeLink(queryItems: [
+            URLQueryItem(name: "url", value: "https://photos.app.goo.gl/2zfZd5aoWS18DRdu8"),
+            URLQueryItem(name: "bg", value: "#f0f0f0"),
+            URLQueryItem(name: "fg", value: "#242424")
+        ]))
+        XCTAssertEqual(teamsWrapped.primary.text, "goo.gl")
+        XCTAssertEqual(teamsWrapped.detail, "photos.app.goo.gl/2zfZd5aoWS18DRdu8")
+        XCTAssertEqual(teamsWrapped.queryParamCount, 0)
+        XCTAssertTrue(teamsWrapped.isWrapped)
+        XCTAssertTrue(teamsWrapped.tooltip.contains("https://photos.app.goo.gl/2zfZd5aoWS18DRdu8"))
+        XCTAssertTrue(teamsWrapped.tooltip.contains("teams.public.onecdn.static.microsoft"))
+
+        // Malformed Teams Safe Link shows wrapper registrable domain alone, path only, and query chip
+        let malformedTeams = URLDisplayFormatter.header(for: teamsSafeLink(queryItems: [
+            URLQueryItem(name: "bg", value: "#f0f0f0"),
+            URLQueryItem(name: "fg", value: "#242424"),
+            URLQueryItem(name: "fg2", value: "#9092c1")
+        ]))
+        XCTAssertEqual(malformedTeams.primary.text, "static.microsoft")
+        XCTAssertEqual(malformedTeams.detail, "teams.public.onecdn.static.microsoft/evergreen-assets/safelinks/2/atp-safelinks.html")
+        XCTAssertEqual(malformedTeams.queryParamCount, 3)
+        XCTAssertEqual(malformedTeams.queryParamChipText, "+3 params")
+        XCTAssertFalse(malformedTeams.isWrapped)
+
         let wrappedHostOnly = URLDisplayFormatter.header(for: safeLink("https://example.com/"))
-        XCTAssertEqual(wrappedHostOnly.primary, .host(HostDisplayParts(prefix: "", registrableDomain: "example.com", suffix: "")))
+        XCTAssertEqual(wrappedHostOnly.primary.text, "example.com")
         XCTAssertTrue(wrappedHostOnly.isWrapped)
         XCTAssertNil(wrappedHostOnly.detail)
+        XCTAssertEqual(wrappedHostOnly.queryParamCount, 0)
+    }
+
+    func testURLDisplayFormatterCollapsesLongTokenAndIDSegmentsAndCountsParams() {
+        // UUID, 24-char ObjectId, 32-char hex, Drive ID, JWT, and base64 with '=' collapse to '…'
+        XCTAssertEqual(
+            URLDisplayFormatter.formattedPath("/workspace/550e8400-e29b-41d4-a716-446655440000/reports"),
+            "/workspace/…/reports"
+        )
+        XCTAssertEqual(
+            URLDisplayFormatter.formattedPath("/orders/507f1f77bcf86cd799439011/receipt"),
+            "/orders/…/receipt"
+        )
+        XCTAssertEqual(
+            URLDisplayFormatter.formattedPath("/p/0123456789abcdef0123456789abcdef"),
+            "/p/…"
+        )
+        XCTAssertEqual(
+            URLDisplayFormatter.formattedPath("/spreadsheets/d/1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms/edit"),
+            "/spreadsheets/d/…/edit"
+        )
+        XCTAssertEqual(
+            URLDisplayFormatter.formattedPath("/auth/eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123def456/callback"),
+            "/auth/…/callback"
+        )
+        XCTAssertEqual(
+            URLDisplayFormatter.formattedPath("/verify/Zm9vYmFyYmF6MTIzNA==/done"),
+            "/verify/…/done"
+        )
+        // Consecutive tokens coalesce to a single '…'
+        XCTAssertEqual(
+            URLDisplayFormatter.formattedPath("/a/507f1f77bcf86cd799439011/0123456789abcdef0123456789abcdef/view"),
+            "/a/…/view"
+        )
+        // Short Google Photos code (< 24 chars) and readable lowercase slugs stay intact
+        XCTAssertEqual(
+            URLDisplayFormatter.formattedPath("/2zfZd5aoWS18DRdu8"),
+            "/2zfZd5aoWS18DRdu8"
+        )
+        XCTAssertEqual(
+            URLDisplayFormatter.formattedPath("/blog/how-to-configure-routing-rules"),
+            "/blog/how-to-configure-routing-rules"
+        )
+
+        // Giant link with 6 query params and fragment
+        let giant = URL(string: "https://docs.sub.example.com/items/550e8400-e29b-41d4-a716-446655440000/details?a=1&b=2&c=3&d=4&e=5&f=6#section-2")!
+        let header = URLDisplayFormatter.header(for: giant)
+        XCTAssertEqual(header.primary.text, "example.com")
+        XCTAssertEqual(header.detail, "docs.sub.example.com/items/…/details")
+        XCTAssertEqual(header.queryParamCount, 6)
+        XCTAssertEqual(header.queryParamChipText, "+6 params")
+        XCTAssertTrue(header.tooltip.contains("?a=1&b=2&c=3&d=4&e=5&f=6#section-2"))
     }
 
     func testURLDisplayFormatterFormatsMailtoSingleAndMultiRecipientTruncation() throws {
@@ -735,7 +1037,7 @@ final class BrowserChooserTests: XCTestCase {
             BrowserProfile(browser: .chrome, directory: "Default", name: "Work"),
             BrowserProfile(browser: .safari, directory: nil, name: "Safari")
         ]
-        let wrappedURL = safeLink("https://admin.shopify.com/store/demo/orders?x=1")
+        let wrappedURL = safeLink("https://admin.shopify.com/store/demo/orders?x=1&y=2")
         let safariURL = AppAssetCache.shared.appURL(forBundleIdentifier: BrowserKind.safari.bundleIdentifier)
         let source = SourceApp(name: "Outlook", bundleIdentifier: BrowserKind.safari.bundleIdentifier, bundleURL: safariURL)
         let chooser = ChooserWindowController(
@@ -770,38 +1072,82 @@ final class BrowserChooserTests: XCTestCase {
 
         let primary = try XCTUnwrap(allLabels.first { $0.identifier?.rawValue == "header-primary" })
         let detail = try XCTUnwrap(allLabels.first { $0.identifier?.rawValue == "header-detail" })
+        let queryChip = try XCTUnwrap(allViews.first { $0.identifier?.rawValue == "header-query-chip" })
+        let queryChipLabel = try XCTUnwrap(allLabels.first { $0.identifier?.rawValue == "header-query-chip-label" })
         let safeLinkPill = try XCTUnwrap(allViews.first { $0.identifier?.rawValue == "header-safe-link-pill" })
         let safeLinkTag = try XCTUnwrap(allLabels.first { $0.identifier?.rawValue == "header-safe-link-tag" })
         let warningBanner = try XCTUnwrap(allViews.first { $0.identifier?.rawValue == "header-warning-banner" })
         let warningLabel = try XCTUnwrap(allLabels.first { $0.identifier?.rawValue == "header-warning" })
 
-        XCTAssertEqual(primary.stringValue, "admin.shopify.com")
-        XCTAssertEqual(detail.stringValue, "/store/demo/orders?x=1")
+        XCTAssertEqual(primary.stringValue, "shopify.com")
+        XCTAssertEqual(detail.stringValue, "admin.shopify.com/store/demo/orders")
         XCTAssertFalse(detail.isHidden)
-        XCTAssertEqual(detail.maximumNumberOfLines, 2)
+        XCTAssertEqual(detail.maximumNumberOfLines, 1)
+        XCTAssertEqual(detail.lineBreakMode, .byTruncatingMiddle)
+        XCTAssertFalse(queryChip.isHidden)
+        XCTAssertEqual(queryChipLabel.stringValue, "+2 params")
         XCTAssertFalse(safeLinkPill.isHidden)
         XCTAssertEqual(safeLinkTag.stringValue, "wrapped by Safe Links")
         XCTAssertFalse(warningBanner.isHidden)
         XCTAssertTrue(warningLabel.stringValue.contains("Saved route unavailable"))
-        XCTAssertTrue(primary.toolTip?.contains("https://admin.shopify.com/store/demo/orders?x=1") == true)
+        XCTAssertTrue(primary.toolTip?.contains("https://admin.shopify.com/store/demo/orders?x=1&y=2") == true)
         XCTAssertTrue(primary.toolTip?.contains("safelinks.protection.outlook.com") == true)
 
         let attr = primary.attributedStringValue
-        let prefixFont = try XCTUnwrap(attr.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)
-        let domainFont = try XCTUnwrap(attr.attribute(.font, at: 6, effectiveRange: nil) as? NSFont)
-        XCTAssertGreaterThanOrEqual(domainFont.pointSize, 20)
-        XCTAssertEqual(prefixFont.pointSize, domainFont.pointSize)
+        let domainFont = try XCTUnwrap(attr.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)
+        XCTAssertEqual(domainFont.pointSize, 21)
+        XCTAssertEqual(primary.font?.pointSize, 21)
         XCTAssertTrue(NSFontManager.shared.traits(of: domainFont).contains(.boldFontMask))
-        XCTAssertFalse(NSFontManager.shared.traits(of: prefixFont).contains(.boldFontMask))
+        let minimumLineHeight = floor(domainFont.ascender - domainFont.descender + domainFont.leading)
+        XCTAssertGreaterThanOrEqual(primary.frame.height, minimumLineHeight, "Primary 21pt label must never clip vertically")
     }
 
-    @MainActor func testLongDetailPathMiddleTruncatesWithinTwoLines() {
-        let veryLongPath = "/store/demo/orders/" + String(repeating: "segment-1234567890/", count: 16) + "?tail=keep-visible"
-        let truncated = ChooserView.middleTruncatedForTwoLines(veryLongPath, font: ChooserView.detailFont, width: 348)
-        XCTAssertNotEqual(truncated, veryLongPath)
-        XCTAssertTrue(truncated.contains("…"))
-        XCTAssertTrue(truncated.hasPrefix("/store/demo/"))
-        XCTAssertTrue(truncated.hasSuffix("?tail=keep-visible"))
+    @MainActor func testHeaderPrimaryLabelNeverClipsAcrossHostAndMailtoAndQueryChipStaysVisible() throws {
+        let profiles = [
+            BrowserProfile(browser: .edge, directory: "Default", name: "Personal"),
+            BrowserProfile(browser: .chrome, directory: "Default", name: "Work")
+        ]
+        let longURL = URL(string: "https://teams.public.onecdn.static.microsoft/evergreen-assets/safelinks/2/atp-safelinks.html?a=1&b=2&c=3&d=4&e=5&f=6")!
+        let chooser = ChooserWindowController(
+            url: longURL,
+            destinations: profiles.map(ChooserDestination.browser),
+            issues: [],
+            choose: { _, _ in },
+            closed: { _ in }
+        )
+        let window = try XCTUnwrap(chooser.window)
+        let contentView = try XCTUnwrap(window.contentView)
+        contentView.layoutSubtreeIfNeeded()
+
+        let views = allSubviews(of: contentView)
+        let labels = views.compactMap { $0 as? NSTextField }
+        let primary = try XCTUnwrap(labels.first { $0.identifier?.rawValue == "header-primary" })
+        let detail = try XCTUnwrap(labels.first { $0.identifier?.rawValue == "header-detail" })
+        let queryChip = try XCTUnwrap(views.first { $0.identifier?.rawValue == "header-query-chip" })
+        let queryChipLabel = try XCTUnwrap(labels.first { $0.identifier?.rawValue == "header-query-chip-label" })
+
+        XCTAssertEqual(primary.stringValue, "static.microsoft")
+        let hostFont = try XCTUnwrap(primary.font)
+        XCTAssertEqual(hostFont.pointSize, 21)
+        XCTAssertGreaterThanOrEqual(primary.frame.height, floor(hostFont.ascender - hostFont.descender + hostFont.leading))
+        XCTAssertEqual(queryChipLabel.stringValue, "+6 params")
+        XCTAssertFalse(queryChip.isHidden)
+        XCTAssertGreaterThanOrEqual(queryChip.frame.width, queryChipLabel.intrinsicContentSize.width)
+        XCTAssertLessThanOrEqual(detail.frame.maxX, queryChip.frame.minX)
+
+        // Reuse for mailto and verify mailto primary also never clips
+        let mailto = try XCTUnwrap(MailtoLink.parse(URL(string: "mailto:alice@example.com?subject=Quarterly%20Review")!))
+        chooser.configure(
+            mailto: mailto,
+            destinations: [.copyAddress],
+            choose: { _, _ in },
+            closed: { _ in }
+        )
+        contentView.layoutSubtreeIfNeeded()
+        let mailtoFont = try XCTUnwrap(primary.font)
+        XCTAssertEqual(mailtoFont.pointSize, 20)
+        XCTAssertGreaterThanOrEqual(primary.frame.height, floor(mailtoFont.ascender - mailtoFont.descender + mailtoFont.leading))
+        XCTAssertTrue(queryChip.isHidden)
     }
 
     // MARK: - Feature 2: Keyword Profile Hints
@@ -1413,9 +1759,11 @@ final class BrowserChooserTests: XCTestCase {
 
         let browserViews = allSubviews(of: try XCTUnwrap(originalWindow.contentView))
         let browserHeaderLabels = browserViews.compactMap { $0 as? NSTextField }
-        XCTAssertEqual(browserHeaderLabels.first { $0.identifier?.rawValue == "header-primary" }?.stringValue, "docs.example.com")
-        XCTAssertEqual(browserHeaderLabels.first { $0.identifier?.rawValue == "header-detail" }?.stringValue, "/guide?tab=1")
+        XCTAssertEqual(browserHeaderLabels.first { $0.identifier?.rawValue == "header-primary" }?.stringValue, "example.com")
+        XCTAssertEqual(browserHeaderLabels.first { $0.identifier?.rawValue == "header-detail" }?.stringValue, "docs.example.com/guide")
         XCTAssertEqual(browserHeaderLabels.first { $0.identifier?.rawValue == "header-detail" }?.isHidden, false)
+        XCTAssertEqual(browserViews.first { $0.identifier?.rawValue == "header-query-chip" }?.isHidden, false)
+        XCTAssertEqual(browserHeaderLabels.first { $0.identifier?.rawValue == "header-query-chip-label" }?.stringValue, "+1 param")
         XCTAssertEqual(browserHeaderLabels.first { $0.identifier?.rawValue == "header-source-app" }?.stringValue, "from Slack")
         XCTAssertEqual(browserViews.first { $0.identifier?.rawValue == "header-source-row" }?.isHidden, false)
         XCTAssertEqual(browserViews.first { $0.identifier?.rawValue == "header-safe-link-pill" }?.isHidden, false)
