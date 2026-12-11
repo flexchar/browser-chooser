@@ -18,6 +18,7 @@ I've been enjoying prompting my AI agent, Codex, on the side to build small, pra
 - Stays running in the background without a Dock icon or Cmd-Tab entry, so the chooser opens in about 0.15 s. A pick hands the link straight to the running browser, which comes to the front in about 0.2-0.3 s.
 - For a Notion page link, offers the installed Notion app first, then JOE Chrome and the other browsers. The app uses whichever accounts are signed into Notion. A saved route for that page pauses so you can choose, with a warning in the chooser. Notion's own link setting may still redirect a browser choice into its app.
 - Can send an exact host, a path within it, or a link containing a configured domain straight to a chosen profile. If that profile is unavailable, the chooser opens with a warning.
+- Checks links offline before you open them for lookalike domains, impersonated brands, spoofed Safe Links wrappers, raw IPs, link shorteners, plain HTTP, credential-lure words on unseen domains, risky TLDs, and first visits. Also checks `mailto:` recipient domains for lookalikes.
 - Opens this manual URL window when launched without a link:
 
 ![Manual web link entry with a demo URL](docs/screenshots/url-entry.png)
@@ -48,6 +49,16 @@ APP='build/Browser Chooser.app/Contents/MacOS/BrowserChooser'
 ```
 
 `--explain-route` is a dry run and doesn't open a browser. It reports `chooser` for a local HTML file. `"$APP" --settings` opens Settings.
+
+## Phishing guard
+
+Browser Chooser runs offline checks on every unwrapped web link (and `mailto:` recipient domains) before opening it. It never contacts the clicked URL or host before you choose a browser, never logs URLs, and never reads browser history, cookies, or credentials.
+
+- First visits show a small grey "first visit" chip. A domain is remembered only after you open it from the chooser, stored locally in `~/Library/Application Support/BrowserChooser/` as salted SHA-256 hashes (no plaintext domains on disk). Domains covered by a routing rule or profile hint count as known.
+- Warnings (shorteners, plain HTTP, raw IPs, non-standard ports, `user@host`, redirect query parameters, or login/payment lure words on unseen domains) add an amber header accent with the reasons.
+- High-risk matches (IDN/punycode, mixed scripts, homoglyphs, lookalikes of protected domains, brand names inside a different domain, or fake Safe Links wrappers) show a red header band, pause matching auto-routes, clear row preselection, disable Return, and require pressing a number key twice (or clicking) to open anyway. Escape always cancels.
+
+You can toggle the guard in Settings. An optional online check (off by default) queries `https://rdap.org/domain/<registrable-domain>` asynchronously with a 1.5 s timeout to flag domains registered within the last 30 days, caching hashed results on disk for 7 days. It sends only the registrable domain, never subdomains, paths, or query parameters.
 
 ## Where settings live
 
