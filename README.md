@@ -6,12 +6,30 @@ I've been enjoying prompting my AI agent, Codex, on the side to build small, pra
 
 ![Browser Chooser menu with demo profiles](docs/screenshots/chooser.png)
 
-*The screenshots use demo profile names and `example.com`, not my browser data.*
+A lookalike login link stops in red. The number has to be pressed twice before it opens.
+
+![Phishing warning for a lookalike login link from Outlook](docs/screenshots/phishing.png)
+
+*Demo profiles. `example.com` and a made-up host, not my browser data.*
+
+## Setup
+
+One command builds it, puts it in Applications, and opens it. It does not change which app opens your links.
+
+```sh
+./scripts/setup.sh
+```
+
+In the window, click **Use this for web links**. macOS may ask you to confirm. Then click any link and press a number.
+
+You need macOS 13 and Xcode, or the Swift toolchain, because the command builds the app on your Mac. There isn't a downloaded app yet.
+
+![The setup window, before web links open here](docs/screenshots/url-entry.png)
 
 ## What it does
 
 - Offers local Chrome and Microsoft Edge profiles plus Safari for `http` and `https` links and local HTML files. HTML files always open the chooser, even when their path contains a saved routing domain. Other custom app schemes stay with their own handlers.
-- Shows the destination host below the list with the registrable domain in bold and the path or query dimmed below it, with the full URL in a tooltip. Wrapped Microsoft Safe Links show the embedded destination marked as wrapped. Click a row, press `1` to `9`, press Return for the highlighted row, or press Escape to cancel.
+- Shows the destination above the list, with the registrable domain in bold and the path or query dimmed under it, and the full URL in a tooltip. Wrapped Microsoft Safe Links show the embedded destination marked as wrapped. Click a row, press `1` to `9`, press Return for the highlighted row, or press Escape to cancel.
 - Highlights a suggested profile at the top with a "suggested" marker when built-in keywords match the decoded URL and no routing rule applies. Hints never auto-open, and saved routing rules always win.
 - Handles `mailto:` links with a dedicated chooser beside the pointer: copy the address by default (Return or `1`), or hand the link to installed Proton Mail, Apple Mail, Gmail in Personal Edge, or Outlook. Missing apps are hidden. Set the Gmail account with `defaults write dk.lvc.browserchooser gmailAuthUser you@example.com`; without it Gmail uses your first signed-in account.
 - Puts Personal Edge first, then JOE, Lumifone, Heat Harmony, PadelYard and LVC Chrome when those profiles are available. Other profiles keep their discovered order, and DS-TTA Chrome goes last.
@@ -19,9 +37,7 @@ I've been enjoying prompting my AI agent, Codex, on the side to build small, pra
 - For a Notion page link, offers the installed Notion app first, then JOE Chrome and the other browsers. The app uses whichever accounts are signed into Notion. A saved route for that page pauses so you can choose, with a warning in the chooser. Notion's own link setting may still redirect a browser choice into its app.
 - Can send an exact host, a path within it, or a link containing a configured domain straight to a chosen profile. If that profile is unavailable, the chooser opens with a warning.
 - Checks links offline before you open them for lookalike domains, impersonated brands, spoofed Safe Links wrappers, raw IPs, link shorteners, plain HTTP, credential-lure words on unseen domains, risky TLDs, and first visits. Also checks `mailto:` recipient domains for lookalikes.
-- Opens this manual URL window when launched without a link:
-
-![Manual web link entry with a demo URL](docs/screenshots/url-entry.png)
+- Opens the setup window when launched without a link. That window is also where you turn it on for web links, and where you can try one URL.
 
 Chrome and Edge profile names come from local browser metadata when the chooser opens. The app does not read cookies or account credentials.
 
@@ -82,7 +98,7 @@ The backup can reveal sites you route, so keep it private. Importing may replace
 
 ## Build and try it
 
-You'll need macOS 13 or later, Swift 6, and a valid Apple Development or Developer ID Application signing identity on your Mac. I haven't published a prebuilt or notarized download.
+`./scripts/setup.sh` is the short path. These are the same steps, one at a time. You need macOS 13 or later, Swift 6, and a valid Apple Development or Developer ID Application signing identity. There isn't a notarized download yet.
 
 ```sh
 swift test

@@ -664,6 +664,9 @@ final class PhishingGuardTests: XCTestCase {
         let labels = views.compactMap { $0 as? NSTextField }
         XCTAssertEqual(views.first { $0.identifier?.rawValue == "header-guard-accent" }?.isHidden, false)
         XCTAssertEqual(views.first { $0.identifier?.rawValue == "header-guard-banner" }?.isHidden, false)
+        XCTAssertEqual(labels.first { $0.identifier?.rawValue == "header-guard-headline" }?.stringValue, "This looks like phishing")
+        XCTAssertEqual(labels.first { $0.identifier?.rawValue == "header-guard-hint" }?.isHidden, false)
+        XCTAssertEqual(labels.first { $0.identifier?.rawValue == "header-guard-hint" }?.stringValue, "Press a number twice to open")
         XCTAssertEqual(labels.first { $0.identifier?.rawValue == "header-guard-confirm" }?.isHidden, true)
         XCTAssertTrue(labels.first { $0.identifier?.rawValue == "header-guard-reason" }?.stringValue.contains("microsoft.com") == true)
 
@@ -682,6 +685,7 @@ final class PhishingGuardTests: XCTestCase {
         let confirmLabel = try XCTUnwrap(labels.first { $0.identifier?.rawValue == "header-guard-confirm" })
         XCTAssertFalse(confirmLabel.isHidden)
         XCTAssertEqual(confirmLabel.stringValue, "press 2 again to open anyway")
+        XCTAssertEqual(labels.first { $0.identifier?.rawValue == "header-guard-hint" }?.isHidden, true)
 
         // Pressing a different number '1' switches confirm prompt without opening
         XCTAssertTrue(chooserView.handleKeyDown(keyCode: 18, characters: "1"))
@@ -1430,6 +1434,64 @@ final class PhishingGuardTests: XCTestCase {
             try pngData.write(to: URL(fileURLWithPath: scenario.outputPath), options: .atomic)
             controller.dismiss()
         }
+
+        if let showcaseDir = ProcessInfo.processInfo.environment["BROWSER_CHOOSER_SHOWCASE_DIR"] {
+            let showcaseDestinations: [ChooserDestination] = [
+                .browser(BrowserProfile(browser: .edge, directory: "Default", name: "Personal")),
+                .browser(BrowserProfile(browser: .chrome, directory: "Default", name: "Work")),
+                .browser(BrowserProfile(browser: .chrome, directory: "Profile 3", name: "Consulting")),
+                .browser(BrowserProfile(browser: .chrome, directory: "Profile 6", name: "Client")),
+                .browser(BrowserProfile(browser: .safari, directory: nil, name: "Safari"))
+            ]
+            let everyday = ChooserWindowController(
+                url: URL(string: "https://example.com/docs")!,
+                destinations: showcaseDestinations,
+                issues: [],
+                guardAssessment: .clean,
+                choose: { _, _ in },
+                closed: { _ in }
+            )
+            try writeChooserPNG(everyday, to: showcaseDir + "/chooser.png")
+            everyday.dismiss()
+
+            let phishURL = URL(string: "https://micros0ft-security.com/account/verify")!
+            let phish = ChooserWindowController(
+                url: phishURL,
+                destinations: showcaseDestinations,
+                issues: [],
+                sourceApp: outlookSource,
+                guardAssessment: guardEngine.evaluate(url: phishURL, seenStore: emptyStore),
+                choose: { _, _ in },
+                closed: { _ in }
+            )
+            try writeChooserPNG(phish, to: showcaseDir + "/phishing.png")
+            phish.dismiss()
+        }
+    }
+
+    @MainActor
+    private func writeChooserPNG(_ controller: ChooserWindowController, to path: String) throws {
+        let window = try XCTUnwrap(controller.window)
+        let contentView = try XCTUnwrap(window.contentView)
+        contentView.layoutSubtreeIfNeeded()
+        let size = contentView.bounds.size
+        let scale: CGFloat = 2.0
+        let rep = try XCTUnwrap(NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: Int(ceil(size.width * scale)),
+            pixelsHigh: Int(ceil(size.height * scale)),
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ))
+        rep.size = size
+        contentView.cacheDisplay(in: contentView.bounds, to: rep)
+        let pngData = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+        try pngData.write(to: URL(fileURLWithPath: path), options: .atomic)
     }
 
     @MainActor

@@ -481,7 +481,9 @@ final class ChooserView: NSViewController {
     private let guardInfoLabel = NSTextField(labelWithString: "")
     private let guardBanner = NSView()
     private let guardBannerStack = NSStackView()
+    private let guardHeadlineLabel = NSTextField(labelWithString: "")
     private let guardReasonLabel = NSTextField(wrappingLabelWithString: "")
+    private let guardHintLabel = NSTextField(labelWithString: "")
     private let guardConfirmLabel = NSTextField(labelWithString: "")
     private let warningBanner = NSView()
     private let warningLabel = NSTextField(wrappingLabelWithString: "")
@@ -724,7 +726,27 @@ final class ChooserView: NSViewController {
         guardConfirmLabel.translatesAutoresizingMaskIntoConstraints = false
         guardConfirmLabel.isHidden = true
 
+        // Headline plus the strongest reason. The resting hint explains the double press before the first key.
+        guardHeadlineLabel.font = .systemFont(ofSize: 12.5, weight: .semibold)
+        guardHeadlineLabel.alignment = .left
+        guardHeadlineLabel.maximumNumberOfLines = 1
+        guardHeadlineLabel.lineBreakMode = .byTruncatingTail
+        guardHeadlineLabel.identifier = NSUserInterfaceItemIdentifier("header-guard-headline")
+        guardHeadlineLabel.translatesAutoresizingMaskIntoConstraints = false
+        guardHeadlineLabel.isHidden = true
+
+        guardHintLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
+        guardHintLabel.textColor = NSColor(calibratedRed: 1.0, green: 0.90, blue: 0.60, alpha: 1)
+        guardHintLabel.alignment = .left
+        guardHintLabel.maximumNumberOfLines = 1
+        guardHintLabel.lineBreakMode = .byTruncatingTail
+        guardHintLabel.identifier = NSUserInterfaceItemIdentifier("header-guard-hint")
+        guardHintLabel.translatesAutoresizingMaskIntoConstraints = false
+        guardHintLabel.isHidden = true
+
+        guardBannerStack.addArrangedSubview(guardHeadlineLabel)
         guardBannerStack.addArrangedSubview(guardReasonLabel)
+        guardBannerStack.addArrangedSubview(guardHintLabel)
         guardBannerStack.addArrangedSubview(guardConfirmLabel)
         guardBanner.isHidden = true
 
@@ -1107,9 +1129,7 @@ final class ChooserView: NSViewController {
             guardInfoChip.isHidden = true
             guardInfoLabel.stringValue = ""
             guardInfoChip.toolTip = nil
-            guardBanner.isHidden = true
-            guardReasonLabel.stringValue = ""
-            guardBanner.toolTip = nil
+            hideGuardBanner()
 
         case .info:
             guardAccentBar.isHidden = true
@@ -1118,15 +1138,15 @@ final class ChooserView: NSViewController {
             if let chipText = assessment.infoChipText {
                 guardInfoChip.isHidden = false
                 guardInfoLabel.stringValue = chipText
+                guardInfoLabel.textColor = NSColor(calibratedWhite: 0.74, alpha: 1)
+                guardInfoChip.layer?.backgroundColor = NSColor(calibratedWhite: 1, alpha: 0.10).cgColor
                 guardInfoChip.toolTip = assessment.allReasonsTooltip
             } else {
                 guardInfoChip.isHidden = true
                 guardInfoLabel.stringValue = ""
                 guardInfoChip.toolTip = nil
             }
-            guardBanner.isHidden = true
-            guardReasonLabel.stringValue = ""
-            guardBanner.toolTip = nil
+            hideGuardBanner()
 
         case .warn:
             guardAccentBar.isHidden = false
@@ -1137,6 +1157,8 @@ final class ChooserView: NSViewController {
             if assessment.hasFirstVisit {
                 guardInfoChip.isHidden = false
                 guardInfoLabel.stringValue = "first visit"
+                guardInfoLabel.textColor = NSColor(calibratedWhite: 0.74, alpha: 1)
+                guardInfoChip.layer?.backgroundColor = NSColor(calibratedWhite: 1, alpha: 0.10).cgColor
                 guardInfoChip.toolTip = assessment.allReasonsTooltip
             } else {
                 guardInfoChip.isHidden = true
@@ -1148,8 +1170,12 @@ final class ChooserView: NSViewController {
             guardBanner.layer?.backgroundColor = NSColor(calibratedRed: 0.96, green: 0.66, blue: 0.16, alpha: 0.16).cgColor
             guardBanner.layer?.borderWidth = 0.5
             guardBanner.layer?.borderColor = NSColor(calibratedRed: 0.96, green: 0.66, blue: 0.16, alpha: 0.35).cgColor
+            guardHeadlineLabel.isHidden = false
+            guardHeadlineLabel.textColor = NSColor(calibratedRed: 1.0, green: 0.86, blue: 0.48, alpha: 1)
+            guardHeadlineLabel.stringValue = "Check this link"
             guardReasonLabel.textColor = NSColor(calibratedRed: 1.0, green: 0.83, blue: 0.44, alpha: 1)
-            guardReasonLabel.stringValue = "⚠ " + assessment.bannerReasons.joined(separator: " · ")
+            guardReasonLabel.stringValue = Self.primaryBannerReason(assessment)
+            setRestingDangerHint(visible: false)
             guardBanner.toolTip = assessment.allReasonsTooltip
 
         case .danger:
@@ -1171,11 +1197,38 @@ final class ChooserView: NSViewController {
             guardBanner.isHidden = false
             guardBanner.layer?.backgroundColor = NSColor(calibratedRed: 0.95, green: 0.22, blue: 0.22, alpha: 0.24).cgColor
             guardBanner.layer?.borderWidth = 1
-            guardBanner.layer?.borderColor = NSColor(calibratedRed: 1.0, green: 0.45, blue: 0.45, alpha: 0.48).cgColor
-            guardReasonLabel.textColor = NSColor(calibratedRed: 1.0, green: 0.88, blue: 0.88, alpha: 1)
-            guardReasonLabel.stringValue = "⚠ " + assessment.bannerReasons.joined(separator: " · ")
+            guardBanner.layer?.borderColor = NSColor(calibratedRed: 1.0, green: 0.72, blue: 0.72, alpha: 0.9).cgColor
+            guardHeadlineLabel.isHidden = false
+            guardHeadlineLabel.textColor = NSColor(calibratedRed: 1.0, green: 0.94, blue: 0.94, alpha: 1)
+            guardHeadlineLabel.stringValue = "This looks like phishing"
+            guardReasonLabel.textColor = NSColor(calibratedWhite: 0.98, alpha: 1)
+            guardReasonLabel.stringValue = Self.primaryBannerReason(assessment)
+            if assessment.hasFirstVisit {
+                guardInfoLabel.textColor = NSColor(calibratedWhite: 0.94, alpha: 1)
+                guardInfoChip.layer?.backgroundColor = NSColor(calibratedWhite: 1, alpha: 0.18).cgColor
+            }
+            let keepArmedConfirm = preserveDangerConfirm && !guardConfirmLabel.isHidden
+            setRestingDangerHint(visible: !keepArmedConfirm)
             guardBanner.toolTip = assessment.allReasonsTooltip
         }
+    }
+
+    private func hideGuardBanner() {
+        guardBanner.isHidden = true
+        guardHeadlineLabel.isHidden = true
+        guardHeadlineLabel.stringValue = ""
+        guardReasonLabel.stringValue = ""
+        setRestingDangerHint(visible: false)
+        guardBanner.toolTip = nil
+    }
+
+    private func setRestingDangerHint(visible: Bool) {
+        guardHintLabel.isHidden = !visible
+        guardHintLabel.stringValue = visible ? "Press a number twice to open" : ""
+    }
+
+    private static func primaryBannerReason(_ assessment: PhishingAssessment) -> String {
+        assessment.bannerReasons.first ?? ""
     }
 
     private static func applyPrimaryHeader(_ primary: HeaderDisplay.Primary, to label: NSTextField) {
@@ -1344,6 +1397,9 @@ final class ChooserView: NSViewController {
         }
         guardConfirmLabel.isHidden = true
         guardConfirmLabel.stringValue = ""
+        if lastGuardAssessment.level == .danger {
+            setRestingDangerHint(visible: true)
+        }
         if wasVisible {
             cachedHeaderHeight = ceil(headerContainer.fittingSize.height)
             onPreferredSizeChanged?()
@@ -1365,6 +1421,7 @@ final class ChooserView: NSViewController {
             guardConfirmLabel.stringValue = "select again to open anyway"
         }
         guardConfirmLabel.isHidden = false
+        setRestingDangerHint(visible: false)
         if wasHidden {
             cachedHeaderHeight = ceil(headerContainer.fittingSize.height)
             onPreferredSizeChanged?()
