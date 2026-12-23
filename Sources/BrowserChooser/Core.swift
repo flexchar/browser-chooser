@@ -95,6 +95,22 @@ enum ProfilePresentation {
     }
 }
 
+enum PromotionBadge: String, Equatable, Sendable {
+    case suggested
+    case usual
+    case used
+}
+
+enum PromotionSource: String, Codable, Equatable, Sendable {
+    case smart
+    case hint
+}
+
+struct PromotedProfile: Equatable, Sendable {
+    let profileID: String
+    let badge: PromotionBadge
+}
+
 enum ChooserDestination: Equatable {
     case notion
     case browser(BrowserProfile)
@@ -126,7 +142,8 @@ enum DestinationPresentation {
         for url: URL,
         profiles: [BrowserProfile],
         notionInstalled: Bool,
-        suggestedProfileID: String? = nil
+        suggestedProfileID: String? = nil,
+        promotedProfiles: [PromotedProfile] = []
     ) -> [ChooserDestination] {
         destinations(
             for: url,
@@ -134,6 +151,7 @@ enum DestinationPresentation {
             resolvedDestination: SafeLinkRouting.destination(for: url),
             alreadyOrdered: false,
             suggestedProfileID: suggestedProfileID,
+            promotedProfiles: promotedProfiles,
             notionInstalled: { notionInstalled }
         )
     }
@@ -144,6 +162,7 @@ enum DestinationPresentation {
         resolvedDestination: RoutingDestination?,
         alreadyOrdered: Bool = false,
         suggestedProfileID: String? = nil,
+        promotedProfiles: [PromotedProfile] = [],
         notionInstalled: () -> Bool
     ) -> [ChooserDestination] {
         let ordered = alreadyOrdered ? profiles : ProfilePresentation.ordered(profiles)
@@ -153,9 +172,29 @@ enum DestinationPresentation {
             let includeNotion = !target.isSafeLink && notionInstalled()
             return (includeNotion ? [.notion] : []) + browsers.map(ChooserDestination.browser)
         }
-        if let suggestedProfileID, let suggested = ordered.first(where: { $0.id == suggestedProfileID }) {
-            let prioritized = [suggested] + ordered.filter { $0.id != suggestedProfileID }
-            return prioritized.map(ChooserDestination.browser)
+        let effectivePromotions: [PromotedProfile]
+        if !promotedProfiles.isEmpty {
+            effectivePromotions = promotedProfiles
+        } else if let suggestedProfileID {
+            effectivePromotions = [PromotedProfile(profileID: suggestedProfileID, badge: .suggested)]
+        } else {
+            effectivePromotions = []
+        }
+        if !effectivePromotions.isEmpty {
+            var seenIDs = Set<String>()
+            var promoted: [BrowserProfile] = []
+            for item in effectivePromotions {
+                guard seenIDs.insert(item.profileID).inserted,
+                      let profile = ordered.first(where: { $0.id == item.profileID }) else {
+                    continue
+                }
+                promoted.append(profile)
+                if promoted.count == 2 { break }
+            }
+            if !promoted.isEmpty {
+                let promotedIDs = Set(promoted.map(\.id))
+                return (promoted + ordered.filter { !promotedIDs.contains($0.id) }).map(ChooserDestination.browser)
+            }
         }
         return ordered.map(ChooserDestination.browser)
     }

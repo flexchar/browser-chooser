@@ -2,8 +2,13 @@ import AppKit
 
 @MainActor
 final class SettingsWindowController: NSWindowController, NSWindowDelegate {
+    private static let matchKinds: [RoutingMatchKind] = [.host, .urlDomain, .urlText, .urlAccount]
+
     private let store: RoutingRuleStore
     private let guardSettings: PhishingGuardSettings
+    private let historySettings: HistorySettings
+    private let smartPicksStore: SmartPicksStore
+    private let linkHistoryStore: LinkHistoryStore
     private let profiles: [BrowserProfile]
     private let closed: @MainActor () -> Void
     private let hostField = NSTextField()
@@ -15,20 +20,29 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private let rulesStack = NSStackView()
     private let phishingGuardEnabledButton = NSButton(checkboxWithTitle: "Enable phishing guard (offline)", target: nil, action: nil)
     private let phishingGuardRDAPButton = NSButton(checkboxWithTitle: "Check domain age online (sends only the domain to rdap.org)", target: nil, action: nil)
+    private let smartListEnabledButton = NSButton(checkboxWithTitle: "Remember profile picks per site (smart list)", target: nil, action: nil)
+    private let historyLogEnabledButton = NSButton(checkboxWithTitle: "Log opened links locally for 7 days (sanitized)", target: nil, action: nil)
+    private let historyActionStatusLabel = NSTextField(labelWithString: "")
     private var editingID: String?
 
     init(
         store: RoutingRuleStore,
         profiles: [BrowserProfile],
         guardSettings: PhishingGuardSettings = PhishingGuardSettings(),
+        historySettings: HistorySettings = .disabled,
+        smartPicksStore: SmartPicksStore = .disabled,
+        linkHistoryStore: LinkHistoryStore = .disabled,
         closed: @escaping @MainActor () -> Void
     ) {
         self.store = store
         self.guardSettings = guardSettings
+        self.historySettings = historySettings
+        self.smartPicksStore = smartPicksStore
+        self.linkHistoryStore = linkHistoryStore
         self.profiles = profiles
         self.closed = closed
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 520), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
-        window.minSize = NSSize(width: 560, height: 520)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 640), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+        window.minSize = NSSize(width: 560, height: 600)
         window.title = "Routing settings"
         window.center()
         super.init(window: window)
@@ -38,9 +52,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         window.contentView = content
         let heading = NSTextField(labelWithString: "Always open matching links in a profile")
         heading.font = .systemFont(ofSize: 16, weight: .semibold)
-        let hint = NSTextField(labelWithString: "Enter a host or domain. Host rules take priority.")
+        let hint = NSTextField(labelWithString: "Enter a host, domain, or account. Account and host rules take priority.")
         hint.textColor = .secondaryLabelColor
-        matchPicker.addItems(withTitles: ["Exact host", "Domain in URL (including emails)", "Text anywhere in URL"])
+        matchPicker.addItems(withTitles: ["Exact host", "Domain in URL (including emails)", "Text anywhere in URL", "Account in URL (authuser / login_hint)"])
         matchPicker.target = self
         matchPicker.action = #selector(matchKindChanged)
         hostField.placeholderString = "work.example.com"
@@ -75,7 +89,33 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         phishingGuardRDAPButton.state = guardSettings.checkDomainAgeOnline ? .on : .off
         phishingGuardRDAPButton.isEnabled = guardSettings.isEnabled
 
-        for view in [heading, hint, matchPicker, hostField, pathHint, pathField, profilePicker, enabledButton, saveButton, cancelButton, errorLabel, scroll, guardSeparator, guardHeading, phishingGuardEnabledButton, phishingGuardRDAPButton] {
+        let historySeparator = NSBox()
+        historySeparator.boxType = .separator
+        let historyHeading = NSTextField(labelWithString: "Smart list & history")
+        historyHeading.font = .systemFont(ofSize: 14, weight: .semibold)
+        smartListEnabledButton.target = self
+        smartListEnabledButton.action = #selector(smartListEnabledChanged)
+        smartListEnabledButton.identifier = NSUserInterfaceItemIdentifier("settings-smart-list-enabled")
+        smartListEnabledButton.state = historySettings.smartListEnabled ? .on : .off
+
+        historyLogEnabledButton.target = self
+        historyLogEnabledButton.action = #selector(historyLogEnabledChanged)
+        historyLogEnabledButton.identifier = NSUserInterfaceItemIdentifier("settings-history-log-enabled")
+        historyLogEnabledButton.state = historySettings.historyLogEnabled ? .on : .off
+
+        let historyHintLabel = NSTextField(labelWithString: "Disabling deletes the 7-day log. Smart list stays separate.")
+        historyHintLabel.font = .systemFont(ofSize: 11)
+        historyHintLabel.textColor = .secondaryLabelColor
+
+        let clearSmartPicksButton = NSButton(title: "Clear learned picks", target: self, action: #selector(clearSmartPicks))
+        clearSmartPicksButton.identifier = NSUserInterfaceItemIdentifier("settings-clear-smart-picks")
+        let clearHistoryLogButton = NSButton(title: "Clear 7-day log", target: self, action: #selector(clearHistoryLog))
+        clearHistoryLogButton.identifier = NSUserInterfaceItemIdentifier("settings-clear-history-log")
+        historyActionStatusLabel.font = .systemFont(ofSize: 11)
+        historyActionStatusLabel.textColor = .secondaryLabelColor
+        historyActionStatusLabel.identifier = NSUserInterfaceItemIdentifier("settings-history-status")
+
+        for view in [heading, hint, matchPicker, hostField, pathHint, pathField, profilePicker, enabledButton, saveButton, cancelButton, errorLabel, scroll, guardSeparator, guardHeading, phishingGuardEnabledButton, phishingGuardRDAPButton, historySeparator, historyHeading, smartListEnabledButton, historyLogEnabledButton, historyHintLabel, clearSmartPicksButton, clearHistoryLogButton, historyActionStatusLabel] {
             view.translatesAutoresizingMaskIntoConstraints = false
             content.addSubview(view)
         }
@@ -92,19 +132,39 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             cancelButton.leadingAnchor.constraint(equalTo: saveButton.trailingAnchor, constant: 10), cancelButton.centerYAnchor.constraint(equalTo: saveButton.centerYAnchor),
             errorLabel.leadingAnchor.constraint(equalTo: heading.leadingAnchor), errorLabel.topAnchor.constraint(equalTo: saveButton.bottomAnchor, constant: 8),
             scroll.leadingAnchor.constraint(equalTo: heading.leadingAnchor), scroll.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -22),
-            scroll.topAnchor.constraint(equalTo: errorLabel.bottomAnchor, constant: 12),
-            scroll.bottomAnchor.constraint(equalTo: guardSeparator.topAnchor, constant: -14),
+            scroll.topAnchor.constraint(equalTo: errorLabel.bottomAnchor, constant: 10),
+            scroll.bottomAnchor.constraint(equalTo: guardSeparator.topAnchor, constant: -12),
+            scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 80),
             rulesStack.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
 
             guardSeparator.leadingAnchor.constraint(equalTo: heading.leadingAnchor),
             guardSeparator.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -22),
-            guardSeparator.bottomAnchor.constraint(equalTo: guardHeading.topAnchor, constant: -12),
+            guardSeparator.bottomAnchor.constraint(equalTo: guardHeading.topAnchor, constant: -10),
             guardHeading.leadingAnchor.constraint(equalTo: heading.leadingAnchor),
-            guardHeading.bottomAnchor.constraint(equalTo: phishingGuardEnabledButton.topAnchor, constant: -8),
+            guardHeading.bottomAnchor.constraint(equalTo: phishingGuardEnabledButton.topAnchor, constant: -6),
             phishingGuardEnabledButton.leadingAnchor.constraint(equalTo: heading.leadingAnchor),
-            phishingGuardEnabledButton.bottomAnchor.constraint(equalTo: phishingGuardRDAPButton.topAnchor, constant: -6),
+            phishingGuardEnabledButton.bottomAnchor.constraint(equalTo: phishingGuardRDAPButton.topAnchor, constant: -5),
             phishingGuardRDAPButton.leadingAnchor.constraint(equalTo: heading.leadingAnchor),
-            phishingGuardRDAPButton.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -18)
+            phishingGuardRDAPButton.bottomAnchor.constraint(equalTo: historySeparator.topAnchor, constant: -12),
+
+            historySeparator.leadingAnchor.constraint(equalTo: heading.leadingAnchor),
+            historySeparator.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -22),
+            historySeparator.bottomAnchor.constraint(equalTo: historyHeading.topAnchor, constant: -10),
+            historyHeading.leadingAnchor.constraint(equalTo: heading.leadingAnchor),
+            historyHeading.bottomAnchor.constraint(equalTo: smartListEnabledButton.topAnchor, constant: -6),
+            smartListEnabledButton.leadingAnchor.constraint(equalTo: heading.leadingAnchor),
+            smartListEnabledButton.bottomAnchor.constraint(equalTo: historyLogEnabledButton.topAnchor, constant: -5),
+            historyLogEnabledButton.leadingAnchor.constraint(equalTo: heading.leadingAnchor),
+            historyLogEnabledButton.bottomAnchor.constraint(equalTo: historyHintLabel.topAnchor, constant: -3),
+            historyHintLabel.leadingAnchor.constraint(equalTo: heading.leadingAnchor, constant: 20),
+            historyHintLabel.bottomAnchor.constraint(equalTo: clearSmartPicksButton.topAnchor, constant: -8),
+            clearSmartPicksButton.leadingAnchor.constraint(equalTo: heading.leadingAnchor),
+            clearSmartPicksButton.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -16),
+            clearHistoryLogButton.leadingAnchor.constraint(equalTo: clearSmartPicksButton.trailingAnchor, constant: 8),
+            clearHistoryLogButton.centerYAnchor.constraint(equalTo: clearSmartPicksButton.centerYAnchor),
+            historyActionStatusLabel.leadingAnchor.constraint(equalTo: clearHistoryLogButton.trailingAnchor, constant: 10),
+            historyActionStatusLabel.trailingAnchor.constraint(lessThanOrEqualTo: content.trailingAnchor, constant: -22),
+            historyActionStatusLabel.centerYAnchor.constraint(equalTo: clearSmartPicksButton.centerYAnchor)
         ])
         enabledButton.state = .on
         reloadList()
@@ -128,9 +188,42 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         guardSettings.checkDomainAgeOnline = phishingGuardRDAPButton.state == .on
     }
 
+    @objc private func smartListEnabledChanged() {
+        historySettings.smartListEnabled = smartListEnabledButton.state == .on
+    }
+
+    @objc private func historyLogEnabledChanged() {
+        let enabled = historyLogEnabledButton.state == .on
+        historySettings.historyLogEnabled = enabled
+        if !enabled {
+            if linkHistoryStore.clear() {
+                historyActionStatusLabel.stringValue = "7-day log deleted."
+            } else {
+                historyActionStatusLabel.stringValue = "Could not delete 7-day log."
+            }
+        } else {
+            historyActionStatusLabel.stringValue = ""
+        }
+    }
+
+    @objc private func clearSmartPicks() {
+        smartPicksStore.clear()
+        historyActionStatusLabel.stringValue = "Cleared learned picks."
+    }
+
+    @objc private func clearHistoryLog() {
+        if linkHistoryStore.clear() {
+            historyActionStatusLabel.stringValue = "Cleared 7-day log."
+        } else {
+            historyActionStatusLabel.stringValue = "Could not delete 7-day log."
+        }
+    }
+
     @objc private func saveRule() {
         do {
-            guard let host = RuleRouting.normalizedHost(hostField.stringValue) else { throw RuleError.invalidHost }
+            guard let host = RuleRouting.normalizedPattern(hostField.stringValue, for: selectedMatchKind) else {
+                throw selectedMatchKind == .urlAccount ? RuleError.invalidAccount : RuleError.invalidHost
+            }
             let rawPath = pathField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
             let pathPrefix: String?
             if selectedMatchKind != .host || rawPath.isEmpty { pathPrefix = nil }
@@ -160,10 +253,21 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         errorLabel.isHidden = true
     }
 
-    var selectedMatchKind: RoutingMatchKind { [.host, .urlDomain, .urlText][max(0, matchPicker.indexOfSelectedItem)] }
+    var selectedMatchKind: RoutingMatchKind {
+        let index = max(0, min(Self.matchKinds.count - 1, matchPicker.indexOfSelectedItem))
+        return Self.matchKinds[index]
+    }
 
     @objc private func matchKindChanged() {
         pathField.isEnabled = selectedMatchKind == .host
+        switch selectedMatchKind {
+        case .host, .urlDomain:
+            hostField.placeholderString = "work.example.com"
+        case .urlText:
+            hostField.placeholderString = "keyword"
+        case .urlAccount:
+            hostField.placeholderString = "name@example.com"
+        }
     }
 
     @objc private func editRule(_ sender: NSButton) {
@@ -175,7 +279,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         guard rules.indices.contains(index) else { return }
         let rule = rules[index]
         editingID = rule.id
-        matchPicker.selectItem(at: [.host, .urlDomain, .urlText].firstIndex(of: rule.kind) ?? 0)
+        matchPicker.selectItem(at: Self.matchKinds.firstIndex(of: rule.kind) ?? 0)
         matchKindChanged()
         hostField.stringValue = rule.host
         pathField.stringValue = rule.pathPrefix ?? ""
@@ -202,7 +306,14 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             row.orientation = .horizontal
             row.spacing = 10
             let name = profiles.first(where: { $0.id == rule.profileID })?.displayName ?? "Unavailable: \(rule.profileID)"
-            let label = NSTextField(labelWithString: "\(rule.enabled ? "" : "Off · ")\(rule.kind == .urlDomain ? "Domain in URL: " : rule.kind == .urlText ? "Text in URL: " : "")\(rule.host)\(rule.pathPrefix ?? "")  →  \(name)")
+            let prefix: String
+            switch rule.kind {
+            case .host: prefix = ""
+            case .urlDomain: prefix = "Domain in URL: "
+            case .urlText: prefix = "Text in URL: "
+            case .urlAccount: prefix = "Account in URL: "
+            }
+            let label = NSTextField(labelWithString: "\(rule.enabled ? "" : "Off · ")\(prefix)\(rule.host)\(rule.pathPrefix ?? "")  →  \(name)")
             label.lineBreakMode = .byTruncatingMiddle
             label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             let edit = NSButton(title: "Edit", target: self, action: #selector(editRule(_:)))

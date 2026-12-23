@@ -11,18 +11,115 @@ struct RoutingRule: Codable, Equatable, Identifiable {
 }
 
 enum RoutingMatchKind: String, Codable {
-    case host, urlDomain, urlText
+    case host, urlDomain, urlText, urlAccount
 }
 
-enum RuleError: LocalizedError {
-    case invalidHost, invalidPathPrefix, duplicateHost, invalidProfile
+enum RuleError: LocalizedError, Equatable {
+    case invalidHost, invalidAccount, invalidPathPrefix, duplicateHost, invalidProfile
 
     var errorDescription: String? {
         switch self {
         case .invalidHost: "Enter a valid web host or paste an http or https URL."
+        case .invalidAccount: "Enter a valid email address such as name@example.com."
         case .invalidPathPrefix: "Enter a path beginning with /, such as /acme. Leave it empty for the whole host."
         case .duplicateHost: "A rule for this host and path prefix already exists."
         case .invalidProfile: "Choose an available browser profile."
+        }
+    }
+}
+
+enum URLAccountExtractor {
+    private static let allowlistedParams: Set<String> = ["authuser", "login_hint", "email"]
+
+    /// Identity and Workspace hosts where an unambiguous account parameter is trusted for auto-routing,
+    /// independent of whether the phishing guard is toggled on. Excludes public hosting such as `sites.google.com`.
+    static let trustedAutoRouteHosts: Set<String> = [
+        "accounts.google.com",
+        "mail.google.com",
+        "drive.google.com",
+        "docs.google.com",
+        "sheets.google.com",
+        "slides.google.com",
+        "calendar.google.com",
+        "meet.google.com",
+        "console.cloud.google.com",
+        "admin.google.com",
+        "contacts.google.com",
+        "chat.google.com",
+        "forms.google.com",
+        "keep.google.com",
+        "photos.google.com",
+        "analytics.google.com",
+        "tagmanager.google.com",
+        "search.google.com",
+        "lookerstudio.google.com",
+        "login.microsoftonline.com",
+        "login.live.com",
+        "outlook.office.com",
+        "outlook.office365.com",
+        "outlook.live.com",
+        "teams.microsoft.com",
+        "portal.azure.com"
+    ]
+
+    static func isTrustedAutoRouteHost(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https",
+              let rawHost = url.host,
+              let host = RuleRouting.normalizedHost(rawHost) else {
+            return false
+        }
+        return trustedAutoRouteHosts.contains(host)
+    }
+
+    /// Extracts a single unambiguous normalized email from allowlisted query params (and one nested `continue` URL) on HTTPS links.
+    /// Rejects conflicting emails or mixed numeric/malformed account selectors.
+    static func extractAccount(from url: URL) -> String? {
+        guard url.scheme?.lowercased() == "https",
+              let rawHost = url.host,
+              RuleRouting.normalizedHost(rawHost) != nil,
+              let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
+              !items.isEmpty else {
+            return nil
+        }
+
+        var accounts = Set<String>()
+        var sawNonEmailSelector = false
+        collectAllowlistedAccounts(from: items, into: &accounts, sawNonEmailSelector: &sawNonEmailSelector)
+        guard !sawNonEmailSelector else { return nil }
+
+        for item in items where item.name.lowercased() == "continue" {
+            guard let rawContinue = item.value, !rawContinue.isEmpty,
+                  let nestedURL = URL(string: rawContinue),
+                  nestedURL.scheme?.lowercased() == "https",
+                  let nestedRawHost = nestedURL.host,
+                  RuleRouting.normalizedHost(nestedRawHost) != nil,
+                  let nestedItems = URLComponents(url: nestedURL, resolvingAgainstBaseURL: false)?.queryItems else {
+                continue
+            }
+            collectAllowlistedAccounts(from: nestedItems, into: &accounts, sawNonEmailSelector: &sawNonEmailSelector)
+            guard !sawNonEmailSelector else { return nil }
+        }
+
+        guard accounts.count == 1 else { return nil }
+        return accounts.first
+    }
+
+    private static func collectAllowlistedAccounts(
+        from items: [URLQueryItem],
+        into accounts: inout Set<String>,
+        sawNonEmailSelector: inout Bool
+    ) {
+        for item in items {
+            guard allowlistedParams.contains(item.name.lowercased()),
+                  let rawValue = item.value, !rawValue.isEmpty else {
+                continue
+            }
+            if let normalized = RuleRouting.normalizedAccount(rawValue) {
+                accounts.insert(normalized)
+            } else {
+                sawNonEmailSelector = true
+                return
+            }
         }
     }
 }
@@ -85,9 +182,61 @@ enum RuleRouting {
         return rawHost
     }
 
+    static func normalizedAccount(_ input: String) -> String? {
+        let value = input.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !value.isEmpty,
+              value.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
+              !value.contains("://"),
+              !value.contains("/"),
+              !value.contains("\\"),
+              !value.contains("?"),
+              !value.contains("#") else {
+            return nil
+        }
+        let parts = value.split(separator: "@", omittingEmptySubsequences: false)
+        guard parts.count == 2 else { return nil }
+        let local = String(parts[0])
+        let domain = String(parts[1])
+
+        guard !local.isEmpty, local.count <= 64,
+              !local.hasPrefix("."), !local.hasSuffix("."), !local.contains(".."),
+              local.utf8.allSatisfy({ byte in
+                  (byte >= 97 && byte <= 122) || (byte >= 48 && byte <= 57) ||
+                  byte == 46 || byte == 95 || byte == 43 || byte == 45
+              }) else {
+            return nil
+        }
+
+        guard !domain.isEmpty, domain.count <= 253, domain.contains("."),
+              !domain.hasPrefix("."), !domain.hasSuffix("."), !domain.contains(".."),
+              domain.split(separator: ".", omittingEmptySubsequences: false).allSatisfy({ label in
+                  !label.isEmpty && label.count <= 63 && label.first != "-" && label.last != "-" &&
+                  label.utf8.allSatisfy { ($0 >= 97 && $0 <= 122) || ($0 >= 48 && $0 <= 57) || $0 == 45 }
+              }) else {
+            return nil
+        }
+
+        return "\(local)@\(domain)"
+    }
+
+    static func normalizedPattern(_ input: String, for kind: RoutingMatchKind) -> String? {
+        switch kind {
+        case .urlAccount: normalizedAccount(input)
+        case .host, .urlDomain, .urlText: normalizedHost(input)
+        }
+    }
+
     static func matchingRule(for url: URL, in rules: [RoutingRule]) -> RoutingRule? {
         guard let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme),
               let host = url.host, let normalized = normalizedHost(host) else { return nil }
+
+        if scheme == "https",
+           rules.contains(where: { $0.enabled && $0.kind == .urlAccount }),
+           let account = URLAccountExtractor.extractAccount(from: url),
+           let accountRule = rules.first(where: { $0.enabled && $0.kind == .urlAccount && $0.host == account }) {
+            return accountRule
+        }
+
         let path = url.path(percentEncoded: true)
         var safePrefixPathChecked = false
         var safePrefixPath = false
@@ -533,15 +682,30 @@ struct AddRuleArguments: Equatable {
     let matchKind: RoutingMatchKind?
 
     static func parse(_ arguments: [String]) -> AddRuleArguments? {
-        guard let first = arguments.first, let host = RuleRouting.normalizedHost(first) else { return nil }
+        guard let first = arguments.first else { return nil }
         var profileID: String?
         var pathPrefix: String?
         var matchKind: RoutingMatchKind?
         var index = 1
         while index < arguments.count {
-            if arguments[index] == "--url-domain" || arguments[index] == "--url-text" {
+            switch arguments[index] {
+            case "--url-domain":
                 guard matchKind == nil else { return nil }
-                matchKind = arguments[index] == "--url-domain" ? .urlDomain : .urlText; index += 1; continue
+                matchKind = .urlDomain
+                index += 1
+                continue
+            case "--url-text":
+                guard matchKind == nil else { return nil }
+                matchKind = .urlText
+                index += 1
+                continue
+            case "--url-account":
+                guard matchKind == nil else { return nil }
+                matchKind = .urlAccount
+                index += 1
+                continue
+            default:
+                break
             }
             guard index + 1 < arguments.count else { return nil }
             switch arguments[index] {
@@ -556,8 +720,18 @@ struct AddRuleArguments: Equatable {
             index += 2
         }
         guard let profileID else { return nil }
-        guard matchKind == nil || matchKind == .host || pathPrefix == nil else { return nil }
+        let effectiveKind = matchKind ?? .host
+        guard effectiveKind == .host || pathPrefix == nil else { return nil }
+        guard let host = RuleRouting.normalizedPattern(first, for: effectiveKind) else { return nil }
         return AddRuleArguments(host: host, pathPrefix: pathPrefix, profileID: profileID, matchKind: matchKind)
+    }
+}
+
+private struct LossyRoutingRule: Decodable {
+    let rule: RoutingRule?
+
+    init(from decoder: Decoder) throws {
+        rule = try? RoutingRule(from: decoder)
     }
 }
 
@@ -582,10 +756,10 @@ final class RoutingRuleStore: @unchecked Sendable {
         lock.unlock()
 
         let loaded: [RoutingRule]
-        if let data, let decoded = try? JSONDecoder().decode([RoutingRule].self, from: data) {
+        if let data, let decoded = try? JSONDecoder().decode([LossyRoutingRule].self, from: data) {
             var seen = Set<String>()
-            loaded = decoded.filter { rule in
-                guard RuleRouting.normalizedHost(rule.host) == rule.host,
+            loaded = decoded.compactMap(\.rule).filter { rule in
+                guard RuleRouting.normalizedPattern(rule.host, for: rule.kind) == rule.host,
                       (rule.kind == .host || rule.pathPrefix == nil),
                       rule.pathPrefix.map({ RuleRouting.normalizedPathPrefix($0) == $0 }) ?? true,
                       BrowserProfile.validID(rule.profileID), !seen.contains(rule.id) else { return false }
@@ -607,7 +781,9 @@ final class RoutingRuleStore: @unchecked Sendable {
     func save(_ rules: [RoutingRule]) throws {
         var seen = Set<String>()
         for rule in rules {
-            guard RuleRouting.normalizedHost(rule.host) == rule.host else { throw RuleError.invalidHost }
+            guard RuleRouting.normalizedPattern(rule.host, for: rule.kind) == rule.host else {
+                throw rule.kind == .urlAccount ? RuleError.invalidAccount : RuleError.invalidHost
+            }
             guard rule.kind == .host || rule.pathPrefix == nil else { throw RuleError.invalidPathPrefix }
             guard rule.pathPrefix.map({ RuleRouting.normalizedPathPrefix($0) == $0 }) ?? true else { throw RuleError.invalidPathPrefix }
             guard BrowserProfile.validID(rule.profileID) else { throw RuleError.invalidProfile }

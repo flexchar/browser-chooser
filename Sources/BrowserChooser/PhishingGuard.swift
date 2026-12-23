@@ -1533,7 +1533,8 @@ final class PhishingGuard: @unchecked Sendable {
         let loweredQuery = query.lowercased()
         let hasRelevantParam = loweredQuery.split(separator: "&").contains { pair in
             guard let eq = pair.firstIndex(of: "=") else { return false }
-            let key = String(pair[..<eq])
+            let rawKey = String(pair[..<eq])
+            let key = rawKey.contains("%") ? (rawKey.removingPercentEncoding?.lowercased() ?? rawKey) : rawKey
             return Self.redirectParamNames.contains(key) || Self.oauthRedirectParamNames.contains(key)
         }
         guard hasRelevantParam else { return [] }

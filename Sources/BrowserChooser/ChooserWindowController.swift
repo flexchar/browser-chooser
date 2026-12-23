@@ -9,7 +9,8 @@ final class ChooserWindowController: NSWindowController {
     private var settings: @MainActor () -> Void
     private let chooserView: ChooserView
     private var lastContentSize: NSSize
-    private var isLaunching = false
+    private(set) var isLaunching = false
+    var currentGuardAssessment: PhishingAssessment { chooserView.currentGuardAssessment }
     private var isShowingSettings = false
     private var isPresented: Bool
     private var currentRowCount = 0
@@ -19,14 +20,19 @@ final class ChooserWindowController: NSWindowController {
         destinations: [ChooserDestination],
         issues: [String],
         suggestedProfileID: String? = nil,
+        promotedProfiles: [PromotedProfile] = [],
         sourceApp: SourceApp? = nil,
         guardAssessment: PhishingAssessment = .clean,
         settings: @escaping @MainActor () -> Void = {},
         choose: @escaping @MainActor (ChooserWindowController, ChooserDestination) -> Void,
         closed: @escaping @MainActor (ChooserWindowController) -> Void
     ) {
-        let effectiveSuggested = guardAssessment.level == .danger ? nil : suggestedProfileID
-        let rows = Self.browserRowItems(for: destinations, suggestedProfileID: effectiveSuggested)
+        let effectivePromotions = Self.effectivePromotions(
+            suggestedProfileID: suggestedProfileID,
+            promotedProfiles: promotedProfiles,
+            guardAssessment: guardAssessment
+        )
+        let rows = Self.browserRowItems(for: destinations, promotedProfiles: effectivePromotions)
         let header = URLDisplayFormatter.header(for: url, issues: issues)
         self.init(
             title: "Choose a browser",
@@ -76,7 +82,7 @@ final class ChooserWindowController: NSWindowController {
 
     convenience init(prewarmedDestinations destinations: [ChooserDestination]) {
         let placeholderURL = URL(string: "https://example.com")!
-        let rows = Self.browserRowItems(for: destinations, suggestedProfileID: nil)
+        let rows = Self.browserRowItems(for: destinations, promotedProfiles: [])
         let header = URLDisplayFormatter.header(for: placeholderURL, issues: [])
         self.init(
             title: "Choose a browser",
@@ -163,14 +169,19 @@ final class ChooserWindowController: NSWindowController {
         destinations: [ChooserDestination],
         issues: [String],
         suggestedProfileID: String? = nil,
+        promotedProfiles: [PromotedProfile] = [],
         sourceApp: SourceApp? = nil,
         guardAssessment: PhishingAssessment = .clean,
         settings: @escaping @MainActor () -> Void = {},
         choose: @escaping @MainActor (ChooserWindowController, ChooserDestination) -> Void,
         closed: @escaping @MainActor (ChooserWindowController) -> Void
     ) {
-        let effectiveSuggested = guardAssessment.level == .danger ? nil : suggestedProfileID
-        let rows = Self.browserRowItems(for: destinations, suggestedProfileID: effectiveSuggested)
+        let effectivePromotions = Self.effectivePromotions(
+            suggestedProfileID: suggestedProfileID,
+            promotedProfiles: promotedProfiles,
+            guardAssessment: guardAssessment
+        )
+        let rows = Self.browserRowItems(for: destinations, promotedProfiles: effectivePromotions)
         let header = URLDisplayFormatter.header(for: url, issues: issues)
         configure(
             title: "Choose a browser",
@@ -332,21 +343,41 @@ final class ChooserWindowController: NSWindowController {
         }
     }
 
-    private static func browserRowItems(for destinations: [ChooserDestination], suggestedProfileID: String?) -> [ChooserRowItem] {
-        destinations.map { destination in
-            let isSuggested: Bool
-            if case .browser(let profile) = destination, let suggestedProfileID {
-                isSuggested = profile.id == suggestedProfileID
+    private static func effectivePromotions(
+        suggestedProfileID: String?,
+        promotedProfiles: [PromotedProfile],
+        guardAssessment: PhishingAssessment
+    ) -> [PromotedProfile] {
+        guard guardAssessment.level != .danger else { return [] }
+        if !promotedProfiles.isEmpty { return promotedProfiles }
+        if let suggestedProfileID {
+            return [PromotedProfile(profileID: suggestedProfileID, badge: .suggested)]
+        }
+        return []
+    }
+
+    private static func browserRowItems(
+        for destinations: [ChooserDestination],
+        promotedProfiles: [PromotedProfile]
+    ) -> [ChooserRowItem] {
+        var badgesByProfileID: [String: PromotionBadge] = [:]
+        for item in promotedProfiles where badgesByProfileID[item.profileID] == nil {
+            badgesByProfileID[item.profileID] = item.badge
+        }
+        return destinations.map { destination in
+            let badge: PromotionBadge?
+            if case .browser(let profile) = destination {
+                badge = badgesByProfileID[profile.id]
             } else {
-                isSuggested = false
+                badge = nil
             }
-            return .browser(destination, isSuggested: isSuggested)
+            return .browser(destination, badge: badge)
         }
     }
 }
 
 private enum ChooserRowItem: Equatable {
-    case browser(ChooserDestination, isSuggested: Bool)
+    case browser(ChooserDestination, badge: PromotionBadge?)
     case mailto(MailtoDestination)
 }
 
@@ -460,6 +491,7 @@ final class ChooserView: NSViewController {
     private var lastSourceApp: SourceApp?
     private var lastIssues: [String]?
     private var lastGuardAssessment: PhishingAssessment = .clean
+    var currentGuardAssessment: PhishingAssessment { lastGuardAssessment }
     private var lastShowSettingsButton: Bool?
     private var cachedHeaderHeight: CGFloat = 52
 
@@ -1472,7 +1504,7 @@ private final class ChooserRowButton: NSButton {
     var isDangerMode = false {
         didSet {
             if !isDangerMode { isHovered = false }
-            if mode == .browser { updateSuggestedBadge(isSuggested && !isDangerMode) }
+            if mode == .browser { updateBadge(isDangerMode ? nil : promotionBadge) }
             updateBackground()
         }
     }
@@ -1485,8 +1517,8 @@ private final class ChooserRowButton: NSButton {
     }
 
     private var mode: Mode = .none
-    private var isSuggested = false
-    private var showingSuggestedBadge = false
+    private var promotionBadge: PromotionBadge?
+    private var displayedBadge: PromotionBadge?
     private var hasMailtoSubtitle = false
     private var showingCopiedFeedback = false
     private var currentItem: ChooserRowItem?
@@ -1631,12 +1663,12 @@ private final class ChooserRowButton: NSButton {
         number.stringValue = shortcut.map { "\($0)." } ?? ""
 
         switch item {
-        case .browser(let destination, let suggested):
+        case .browser(let destination, let promotionBadge):
             ensureBrowserMode()
-            isSuggested = suggested
-            updateSuggestedBadge(suggested && !isDangerMode)
+            self.promotionBadge = promotionBadge
+            updateBadge(isDangerMode ? nil : promotionBadge)
             toolTip = destination == .notion ? "Opens with accounts signed into Notion" : destination.displayName
-            setAccessibilityLabel(suggested ? "\(destination.displayName), suggested" : destination.displayName)
+            setAccessibilityLabel(promotionBadge.map { "\(destination.displayName), \($0.rawValue)" } ?? destination.displayName)
 
             switch destination {
             case .notion:
@@ -1656,7 +1688,7 @@ private final class ChooserRowButton: NSButton {
 
         case .mailto(let destination):
             ensureMailtoMode()
-            isSuggested = false
+            promotionBadge = nil
             toolTip = destination.displayName
             setAccessibilityLabel(destination.displayName)
             mailtoTitleField.stringValue = destination.title
@@ -1692,22 +1724,33 @@ private final class ChooserRowButton: NSButton {
         addSubview(profileName)
         NSLayoutConstraint.activate(browserBaseConstraints)
         profileTrailingToIconConstraint.isActive = true
-        showingSuggestedBadge = false
+        displayedBadge = nil
         mode = .browser
     }
 
-    private func updateSuggestedBadge(_ suggested: Bool) {
-        guard suggested != showingSuggestedBadge else { return }
-        if suggested {
-            profileTrailingToIconConstraint.isActive = false
-            addSubview(badgeContainer)
-            NSLayoutConstraint.activate(suggestedBadgeConstraints)
-            showingSuggestedBadge = true
+    private func updateBadge(_ nextBadge: PromotionBadge?) {
+        guard nextBadge != displayedBadge else { return }
+        if let nextBadge {
+            badge.stringValue = nextBadge.rawValue
+            switch nextBadge {
+            case .suggested, .usual:
+                badgeContainer.layer?.backgroundColor = NSColor(calibratedWhite: 1, alpha: 0.16).cgColor
+                badge.textColor = NSColor(calibratedWhite: 0.92, alpha: 1)
+            case .used:
+                badgeContainer.layer?.backgroundColor = NSColor(calibratedWhite: 1, alpha: 0.09).cgColor
+                badge.textColor = NSColor(calibratedWhite: 0.68, alpha: 1)
+            }
+            if displayedBadge == nil {
+                profileTrailingToIconConstraint.isActive = false
+                addSubview(badgeContainer)
+                NSLayoutConstraint.activate(suggestedBadgeConstraints)
+            }
+            displayedBadge = nextBadge
         } else {
             NSLayoutConstraint.deactivate(suggestedBadgeConstraints)
             badgeContainer.removeFromSuperview()
             profileTrailingToIconConstraint.isActive = true
-            showingSuggestedBadge = false
+            displayedBadge = nil
         }
     }
 
@@ -1720,7 +1763,8 @@ private final class ChooserRowButton: NSButton {
             browser.removeFromSuperview()
             profileName.removeFromSuperview()
             badgeContainer.removeFromSuperview()
-            showingSuggestedBadge = false
+            displayedBadge = nil
+            promotionBadge = nil
         }
         addSubview(mailtoTitleField)
         NSLayoutConstraint.activate(mailtoTitleBaseConstraints)
@@ -1781,7 +1825,7 @@ private final class ChooserRowButton: NSButton {
             layer?.backgroundColor = NSColor(calibratedRed: 0.12, green: 0.35, blue: 0.83, alpha: 1).cgColor
         } else if isDangerMode && isHovered {
             layer?.backgroundColor = NSColor(calibratedWhite: 1, alpha: 0.08).cgColor
-        } else if isSuggested && !isDangerMode {
+        } else if let promotionBadge, promotionBadge != .used, !isDangerMode {
             layer?.backgroundColor = NSColor(calibratedRed: 0.12, green: 0.35, blue: 0.83, alpha: 0.28).cgColor
         } else {
             layer?.backgroundColor = NSColor.clear.cgColor

@@ -5,16 +5,39 @@ import Foundation
 @main
 struct BrowserChooserMain {
     @MainActor static func main() {
+        let guardSettings = PhishingGuardSettings()
+        let historySettings = HistorySettings()
+        let ruleStore = RoutingRuleStore()
+        let seenDomainStore = SeenDomainStore(settings: guardSettings)
+        let smartPicksStore = SmartPicksStore(
+            defaults: .standard,
+            guardSettings: guardSettings,
+            historySettings: historySettings
+        )
+        let linkHistoryStore = LinkHistoryStore(settings: historySettings)
+        let profileCache = ProfileCache()
+
         if let exitCode = CLIHandler.runIfCLI(
             arguments: CommandLine.arguments,
-            ruleStore: RoutingRuleStore(),
-            profileCache: ProfileCache(),
+            ruleStore: ruleStore,
+            guardSettings: guardSettings,
+            seenDomainStore: seenDomainStore,
+            smartPicksStore: smartPicksStore,
+            linkHistoryStore: linkHistoryStore,
+            profileCache: profileCache,
             timer: .shared
         ) {
             exit(exitCode)
         }
         let application = NSApplication.shared
-        let delegate = AppDelegate()
+        let delegate = AppDelegate(
+            ruleStore: ruleStore,
+            guardSettings: guardSettings,
+            seenDomainStore: seenDomainStore,
+            historySettings: historySettings,
+            smartPicksStore: smartPicksStore,
+            linkHistoryStore: linkHistoryStore
+        )
         application.delegate = delegate
         application.run()
         withExtendedLifetime(delegate) {}
@@ -23,17 +46,97 @@ struct BrowserChooserMain {
 
 @MainActor
 enum CLIHandler {
+    static func explainRouteSummary(for plan: RoutePlan) -> String {
+        let label = plan.destination.map { URLRouter.hostLabel(for: $0.url) + ($0.isSafeLink ? " (via Safe Link)" : "") } ?? URLRouter.hostLabel(for: plan.url)
+        if let profile = plan.autoRouteProfile, plan.canAutoRoute {
+            if let rule = plan.matchedRule, rule.kind != .host {
+                return "\(label) → \(profile.id) (rule: \(rule.kind.rawValue))"
+            }
+            return "\(label) → \(profile.id)"
+        }
+        if plan.pausedByGuard {
+            let reason: String
+            if plan.matchedRule?.kind == .urlAccount,
+               let dest = plan.destination,
+               !URLAccountExtractor.isTrustedAutoRouteHost(dest.url) {
+                reason = "Untrusted host for account auto-route"
+            } else {
+                reason = plan.guardAssessment.bannerReasons.first
+                    ?? (plan.guardAssessment.hasFirstVisit ? "First visit to this domain" : "Phishing guard check")
+            }
+            return "\(label) → chooser (paused by phishing guard: \(reason))"
+        }
+        if let issue = plan.issue {
+            return "\(label) → chooser (\(issue))"
+        }
+        if !plan.promotedProfiles.isEmpty {
+            if plan.promotionSource == .smart {
+                let summary = plan.promotedProfiles.map { "\($0.profileID) [\($0.badge.rawValue)]" }.joined(separator: ", ")
+                return "\(label) → chooser (smart: \(summary))"
+            }
+            return "\(label) → chooser (suggested: \(plan.promotedProfiles[0].profileID))"
+        }
+        return "\(label) → chooser"
+    }
+
     static func runIfCLI(
         arguments: [String],
         ruleStore: RoutingRuleStore,
+        guardSettings: PhishingGuardSettings = PhishingGuardSettings(),
+        seenDomainStore: SeenDomainStore? = nil,
+        phishingGuard: PhishingGuard = .shared,
+        smartPicksStore: SmartPicksStore = .disabled,
+        linkHistoryStore: LinkHistoryStore = .disabled,
         profileCache: ProfileCache,
         timer: PerfTimer
     ) -> Int32? {
         let filteredArgs = arguments.filter { $0 != "--timing" }
+        if let index = filteredArgs.firstIndex(of: "--history-report") {
+            var days = LinkHistoryStore.retentionDays
+            var asJSON = false
+            var argIndex = index + 1
+            while argIndex < filteredArgs.count {
+                switch filteredArgs[argIndex] {
+                case "--json":
+                    asJSON = true
+                    argIndex += 1
+                case "--days":
+                    guard argIndex + 1 < filteredArgs.count,
+                          let parsed = Int(filteredArgs[argIndex + 1]),
+                          (1...LinkHistoryStore.retentionDays).contains(parsed) else {
+                        fputs("Usage: --history-report [--days 1..\(LinkHistoryStore.retentionDays)] [--json]\n", stderr)
+                        return 2
+                    }
+                    days = parsed
+                    argIndex += 2
+                default:
+                    fputs("Usage: --history-report [--days 1..\(LinkHistoryStore.retentionDays)] [--json]\n", stderr)
+                    return 2
+                }
+            }
+            let profiles = ProfileCatalog.availableProfiles(using: profileCache).snapshot.profiles
+            let entries = linkHistoryStore.loadEntries(withinDays: days)
+            let report = LinkHistoryReport.generate(
+                entries: entries,
+                rules: ruleStore.load(),
+                profiles: profiles,
+                days: days
+            )
+            if asJSON {
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                if let data = try? encoder.encode(report), let text = String(data: data, encoding: .utf8) {
+                    print(text)
+                }
+            } else {
+                print(report.formattedText())
+            }
+            return 0
+        }
         if let index = filteredArgs.firstIndex(of: "--add-rule") {
             let tStart = timer.now()
             guard let request = AddRuleArguments.parse(Array(filteredArgs.dropFirst(index + 1))) else {
-                fputs("Usage: --add-rule HOST [--path-prefix /path | --url-domain] --profile browser:directory\n", stderr)
+                fputs("Usage: --add-rule HOST_OR_ACCOUNT [--path-prefix /path | --url-domain | --url-text | --url-account] --profile browser:directory\n", stderr)
                 return 2
             }
             let profiles = ProfileCatalog.availableProfiles(using: profileCache).snapshot.profiles
@@ -54,7 +157,11 @@ enum CLIHandler {
                     rulesMs: PerfTimer.ms(from: tProfiles, to: tEnd),
                     totalMs: PerfTimer.ms(from: tStart, to: tEnd)
                 )
-                print("Saved \(request.host)\(request.pathPrefix ?? "") → \(profile.id)")
+                if request.matchKind == .urlAccount {
+                    print("Saved account rule → \(profile.id)")
+                } else {
+                    print("Saved \(request.host)\(request.pathPrefix ?? "") → \(profile.id)")
+                }
                 return 0
             } catch {
                 fputs("Cannot save rule: \(error.localizedDescription)\n", stderr)
@@ -80,20 +187,17 @@ enum CLIHandler {
             }
             let profiles = ProfileCatalog.availableProfiles(using: profileCache).snapshot.profiles
             let tProfiles = timer.now()
-            let destination = url.isFileURL ? nil : SafeLinkRouting.destination(for: url)
-            let decision = RouteEvaluator.decide(for: url, destination: destination, profiles: profiles, ruleStore: ruleStore)
+            let plan = RoutePlanner.evaluate(
+                for: url,
+                profiles: profiles,
+                ruleStore: ruleStore,
+                guardSettings: guardSettings,
+                seenDomainStore: seenDomainStore,
+                phishingGuard: phishingGuard,
+                smartPicksStore: smartPicksStore
+            )
             let tRules = timer.now()
-            let label = destination.map { URLRouter.hostLabel(for: $0.url) + ($0.isSafeLink ? " (via Safe Link)" : "") } ?? URLRouter.hostLabel(for: url)
-            if let profile = decision.profile {
-                print("\(label) → \(profile.id)")
-            } else if let issue = decision.issue {
-                print("\(label) → chooser (\(issue))")
-            } else if !decision.matchedRule,
-                      let hint = ProfileHints.suggestedProfileID(for: url, profiles: profiles, resolvedDestination: destination) {
-                print("\(label) → chooser (suggested: \(hint))")
-            } else {
-                print("\(label) → chooser")
-            }
+            print(explainRouteSummary(for: plan))
             let tEnd = timer.now()
             timer.recordCLI(
                 command: .explainRoute,
@@ -136,18 +240,219 @@ enum RouteEvaluator {
         profiles: [BrowserProfile],
         ruleStore: RoutingRuleStore
     ) -> (profile: BrowserProfile?, issue: String?, matchedRule: Bool, matchedRuleKind: RoutingMatchKind?) {
+        decide(for: url, destination: destination, profiles: profiles, rules: ruleStore.load())
+    }
+
+    static func decide(
+        for url: URL,
+        destination: RoutingDestination?,
+        profiles: [BrowserProfile],
+        rules: [RoutingRule]
+    ) -> (profile: BrowserProfile?, issue: String?, matchedRule: Bool, matchedRuleKind: RoutingMatchKind?) {
         if url.isFileURL || MailtoLink.parse(url) != nil { return (nil, nil, false, nil) }
         guard let destination else { return (nil, nil, false, nil) }
         // Notion page links need an account choice. A saved browser route would hide that choice.
         if DestinationPresentation.isNotionPage(destination.url) {
-            let matched = RuleRouting.matchingRule(for: destination.url, in: ruleStore.load())
+            let matched = RuleRouting.matchingRule(for: destination.url, in: rules)
             return (nil, matched != nil ? "Choose Notion or a browser for this page. Its saved route is paused." : nil, matched != nil, matched?.kind)
         }
-        guard let rule = RuleRouting.matchingRule(for: destination.url, in: ruleStore.load()) else { return (nil, nil, false, nil) }
+        guard let rule = RuleRouting.matchingRule(for: destination.url, in: rules) else { return (nil, nil, false, nil) }
         guard let profile = RuleRouting.availableProfile(for: rule, profiles: profiles) else {
-            return (nil, "Saved route unavailable for \(rule.host). Choose a browser or update Settings.", true, rule.kind)
+            let issue = rule.kind == .urlAccount
+                ? "Saved account route unavailable. Choose a browser or update Settings."
+                : "Saved route unavailable for \(rule.host). Choose a browser or update Settings."
+            return (nil, issue, true, rule.kind)
         }
         return (profile, nil, true, rule.kind)
+    }
+}
+
+struct RoutePlan {
+    let url: URL
+    let destination: RoutingDestination?
+    let matchedRule: RoutingRule?
+    let autoRouteProfile: BrowserProfile?
+    let issue: String?
+    let guardAssessment: PhishingAssessment
+    let pausedByGuard: Bool
+    let promotedProfiles: [PromotedProfile]
+    let promotionSource: PromotionSource?
+    let isNotionPage: Bool
+    let rulesMs: Double
+    let guardMs: Double
+
+    var canAutoRoute: Bool { autoRouteProfile != nil && !pausedByGuard }
+}
+
+enum RoutePlanner {
+    static func evaluate(
+        for url: URL,
+        profiles: [BrowserProfile],
+        ruleStore: RoutingRuleStore,
+        guardSettings: PhishingGuardSettings,
+        seenDomainStore: SeenDomainStore?,
+        phishingGuard: PhishingGuard,
+        smartPicksStore: SmartPicksStore,
+        timer: PerfTimer = .disabled
+    ) -> RoutePlan {
+        let tRulesStart = timer.now()
+        let rules = ruleStore.load()
+        if url.isFileURL || MailtoLink.parse(url) != nil {
+            let tEnd = timer.now()
+            return RoutePlan(
+                url: url,
+                destination: nil,
+                matchedRule: nil,
+                autoRouteProfile: nil,
+                issue: nil,
+                guardAssessment: .clean,
+                pausedByGuard: false,
+                promotedProfiles: [],
+                promotionSource: nil,
+                isNotionPage: false,
+                rulesMs: PerfTimer.ms(from: tRulesStart, to: tEnd),
+                guardMs: 0
+            )
+        }
+
+        let destination = SafeLinkRouting.destination(for: url)
+        let tRulesLoaded = timer.now()
+        let assessment = phishingGuard.evaluate(
+            url: url,
+            resolvedDestination: destination,
+            rules: rules,
+            seenStore: seenDomainStore,
+            isEnabled: guardSettings.isEnabled
+        )
+        let tGuardEnd = timer.now()
+        let guardMs = PerfTimer.ms(from: tRulesLoaded, to: tGuardEnd)
+
+        guard let destination else {
+            return RoutePlan(
+                url: url,
+                destination: nil,
+                matchedRule: nil,
+                autoRouteProfile: nil,
+                issue: nil,
+                guardAssessment: assessment,
+                pausedByGuard: false,
+                promotedProfiles: [],
+                promotionSource: nil,
+                isNotionPage: false,
+                rulesMs: PerfTimer.ms(from: tRulesStart, to: tRulesLoaded),
+                guardMs: guardMs
+            )
+        }
+
+        let isNotionPage = DestinationPresentation.isNotionPage(destination.url)
+        let matchedRule = RuleRouting.matchingRule(for: destination.url, in: rules)
+        let tRouteEnd = timer.now()
+        let rulesMs = PerfTimer.ms(from: tRulesStart, to: tRulesLoaded) + PerfTimer.ms(from: tGuardEnd, to: tRouteEnd)
+
+        if isNotionPage {
+            let issue = matchedRule != nil ? "Choose Notion or a browser for this page. Its saved route is paused." : nil
+            return RoutePlan(
+                url: url,
+                destination: destination,
+                matchedRule: matchedRule,
+                autoRouteProfile: nil,
+                issue: issue,
+                guardAssessment: assessment,
+                pausedByGuard: false,
+                promotedProfiles: [],
+                promotionSource: nil,
+                isNotionPage: true,
+                rulesMs: rulesMs,
+                guardMs: guardMs
+            )
+        }
+
+        if let rule = matchedRule {
+            let profile = RuleRouting.availableProfile(for: rule, profiles: profiles)
+            let paused = profile != nil && Self.shouldPauseAutoRoute(
+                assessment: assessment,
+                matchedRuleKind: rule.kind,
+                destination: destination
+            )
+            let issue: String?
+            if profile == nil {
+                issue = rule.kind == .urlAccount
+                    ? "Saved account route unavailable. Choose a browser or update Settings."
+                    : "Saved route unavailable for \(rule.host). Choose a browser or update Settings."
+            } else {
+                issue = nil
+            }
+            return RoutePlan(
+                url: url,
+                destination: destination,
+                matchedRule: rule,
+                autoRouteProfile: profile,
+                issue: issue,
+                guardAssessment: assessment,
+                pausedByGuard: paused,
+                promotedProfiles: [],
+                promotionSource: nil,
+                isNotionPage: false,
+                rulesMs: rulesMs,
+                guardMs: guardMs
+            )
+        }
+
+        var promotedProfiles: [PromotedProfile] = []
+        var promotionSource: PromotionSource? = nil
+        if assessment.level <= .info {
+            let allowAccountKey = !assessment.hasFirstVisit && URLAccountExtractor.isTrustedAutoRouteHost(destination.url)
+            let smart = smartPicksStore.promotedProfiles(
+                for: destination.url,
+                profiles: profiles,
+                allowAccountKey: allowAccountKey
+            )
+            if !smart.isEmpty {
+                promotedProfiles = smart
+                promotionSource = .smart
+            } else if let hint = ProfileHints.suggestedProfileID(for: url, profiles: profiles, resolvedDestination: destination) {
+                promotedProfiles = [PromotedProfile(profileID: hint, badge: .suggested)]
+                promotionSource = .hint
+            }
+        } else if assessment.level < .danger,
+                  let hint = ProfileHints.suggestedProfileID(for: url, profiles: profiles, resolvedDestination: destination) {
+            promotedProfiles = [PromotedProfile(profileID: hint, badge: .suggested)]
+            promotionSource = .hint
+        }
+
+        return RoutePlan(
+            url: url,
+            destination: destination,
+            matchedRule: nil,
+            autoRouteProfile: nil,
+            issue: nil,
+            guardAssessment: assessment,
+            pausedByGuard: false,
+            promotedProfiles: promotedProfiles,
+            promotionSource: promotionSource,
+            isNotionPage: false,
+            rulesMs: rulesMs,
+            guardMs: guardMs
+        )
+    }
+
+    static func shouldPauseAutoRoute(
+        assessment: PhishingAssessment,
+        matchedRuleKind: RoutingMatchKind?,
+        destination: RoutingDestination?
+    ) -> Bool {
+        if assessment.level == .danger { return true }
+        if assessment.level >= .warn, let kind = matchedRuleKind, kind != .host {
+            return true
+        }
+        if matchedRuleKind == .urlAccount {
+            guard let destURL = destination?.url,
+                  URLAccountExtractor.isTrustedAutoRouteHost(destURL),
+                  !assessment.hasFirstVisit else {
+                return true
+            }
+        }
+        return false
     }
 }
 
@@ -167,6 +472,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let seenDomainStore: SeenDomainStore
     private let phishingGuard: PhishingGuard
     private let domainAgeChecker: DomainAgeChecker
+    private let historySettings: HistorySettings
+    private let smartPicksStore: SmartPicksStore
+    private let linkHistoryStore: LinkHistoryStore
     private let profileCache = ProfileCache()
     private let profileProvider: (@MainActor () -> ProfileSnapshot)?
     private let browserOpener: OpenBrowser
@@ -183,13 +491,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private struct ActiveChooserContext {
         let url: URL
         let profiles: [BrowserProfile]
-        let baseIssues: [String]
-        let suggestedProfileID: String?
+        let profileIssues: [String]
         let sourceApp: SourceApp?
-        let destination: RoutingDestination?
         let alreadyOrdered: Bool
-        let matchedProfileAvailable: Bool
-        let matchedRuleKind: RoutingMatchKind?
+        let isFailedAutoRoute: Bool
     }
 
     private struct ActiveMailtoContext {
@@ -202,7 +507,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var activeGuardTask: Task<Void, Never>?
     private var activeChooserContext: ActiveChooserContext?
     private var activeMailtoContext: ActiveMailtoContext?
-    private var deferredFailure: (url: URL, sourceApp: SourceApp?, profiles: [BrowserProfile], issues: [String])?
+    private var deferredFailure: (url: URL, sourceApp: SourceApp?, profiles: [BrowserProfile], issues: [String], plan: RoutePlan)?
     private var deferredManualError: Error?
     private var focusHandedToBrowser = false
 
@@ -211,6 +516,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
          seenDomainStore: SeenDomainStore? = nil,
          phishingGuard: PhishingGuard = .shared,
          domainAgeChecker: DomainAgeChecker? = nil,
+         historySettings: HistorySettings = .disabled,
+         smartPicksStore: SmartPicksStore = .disabled,
+         linkHistoryStore: LinkHistoryStore = .disabled,
          profileProvider: (@MainActor () -> ProfileSnapshot)? = nil,
          browserOpener: @escaping OpenBrowser = BrowserLauncher.open,
          notionOpener: @escaping OpenNotion = NotionLauncher.open,
@@ -228,6 +536,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.seenDomainStore = seenDomainStore ?? SeenDomainStore(settings: guardSettings)
         self.phishingGuard = phishingGuard
         self.domainAgeChecker = domainAgeChecker ?? DomainAgeChecker(settings: guardSettings)
+        self.historySettings = historySettings
+        self.smartPicksStore = smartPicksStore
+        self.linkHistoryStore = linkHistoryStore
         self.profileProvider = profileProvider
         self.browserOpener = browserOpener
         self.notionOpener = notionOpener
@@ -256,6 +567,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Stay warm between links. Without this, macOS quits a windowless app within seconds.
         ProcessInfo.processInfo.disableAutomaticTermination("Waiting for the next link")
         installMenu()
+        linkHistoryStore.pruneExpired()
         let args = CommandLine.arguments
         if args.contains("--settings") { showSettings(); return }
         if let url = URLRouter.validatedIncomingURL(from: args) {
@@ -312,6 +624,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let tStart = timer.now()
         _ = ruleStore.load()
         seenDomainStore.warmUp()
+        smartPicksStore.warmUp()
         let tRules = timer.now()
         let available = availableProfilesWithMetrics()
         let tProfiles = timer.now()
@@ -386,34 +699,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         let available = availableProfilesWithMetrics()
         let tProfiles = timer.now()
-        let destination = url.isFileURL ? nil : SafeLinkRouting.destination(for: url)
-        let loadedRules = ruleStore.load()
-        let decision = RouteEvaluator.decide(for: url, destination: destination, profiles: available.snapshot.profiles, ruleStore: ruleStore)
-        let tRules = timer.now()
-        let suggestedProfileID = decision.matchedRule ? nil : ProfileHints.suggestedProfileID(
+        let plan = RoutePlanner.evaluate(
             for: url,
             profiles: available.snapshot.profiles,
-            resolvedDestination: destination
-        )
-        let guardAssessment = phishingGuard.evaluate(
-            url: url,
-            resolvedDestination: destination,
-            rules: loadedRules,
-            seenStore: seenDomainStore,
-            isEnabled: guardSettings.isEnabled
+            ruleStore: ruleStore,
+            guardSettings: guardSettings,
+            seenDomainStore: seenDomainStore,
+            phishingGuard: phishingGuard,
+            smartPicksStore: smartPicksStore,
+            timer: timer
         )
         let tGuard = timer.now()
         let profilesMs = PerfTimer.ms(from: tStart, to: tProfiles)
-        let rulesMs = PerfTimer.ms(from: tProfiles, to: tRules)
-        let guardMs = PerfTimer.ms(from: tRules, to: tGuard)
+        let rulesMs = plan.rulesMs
+        let guardMs = plan.guardMs
         let cacheState: PerfTimer.CacheState = available.allCacheHits ? .hit : .miss
 
-        let shouldPauseAutoRoute = Self.shouldPauseAutoRoute(
-            assessment: guardAssessment,
-            matchedRuleKind: decision.matchedRuleKind
-        )
-
-        if let profile = decision.profile, !shouldPauseAutoRoute {
+        if let profile = plan.autoRouteProfile, plan.canAutoRoute {
             automaticURL = url
             let id = UUID()
             guard launchGate.begin(id) else { automaticURL = nil; pendingURLs.enqueue(incoming); return }
@@ -422,7 +724,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 profilesMs: profilesMs,
                 rulesMs: rulesMs,
                 guardMs: guardMs,
-                guardSignals: guardAssessment.signals.count,
+                guardSignals: plan.guardAssessment.signals.count,
                 destMs: 0,
                 uiMs: 0,
                 showMs: 0,
@@ -437,42 +739,66 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 _ = self.launchGate.finish(id)
                 self.automaticURL = nil
                 switch result {
-                case .success: self.focusHandedToBrowser = true; self.presentNextIfNeeded(); self.hideIfIdle()
+                case .success:
+                    if let resolved = plan.destination {
+                        self.linkHistoryStore.recordOpen(
+                            url: resolved.url,
+                            mode: "auto",
+                            sourceApp: sourceApp?.name,
+                            chosenProfileID: profile.id,
+                            promotedProfileIDs: [],
+                            promotionSource: nil,
+                            matchedRuleKind: plan.matchedRule?.kind,
+                            guardPaused: false
+                        )
+                    }
+                    self.focusHandedToBrowser = true
+                    self.presentNextIfNeeded()
+                    self.hideIfIdle()
                 case .failure(let error):
                     let issues = available.snapshot.issues + [error.localizedDescription]
-                    if self.settingsController != nil { self.deferredFailure = (url, sourceApp, available.snapshot.profiles, issues) }
-                    else {
+                    if self.settingsController != nil {
+                        self.deferredFailure = (url, sourceApp, available.snapshot.profiles, issues, plan)
+                    } else {
+                        let fallbackPlan = RoutePlan(
+                            url: url,
+                            destination: plan.destination,
+                            matchedRule: plan.matchedRule,
+                            autoRouteProfile: nil,
+                            issue: plan.issue,
+                            guardAssessment: plan.guardAssessment,
+                            pausedByGuard: plan.pausedByGuard,
+                            promotedProfiles: [],
+                            promotionSource: nil,
+                            isNotionPage: plan.isNotionPage,
+                            rulesMs: plan.rulesMs,
+                            guardMs: plan.guardMs
+                        )
                         self.presentChooser(
                             url,
                             profiles: available.snapshot.profiles,
                             issues: issues,
-                            suggestedProfileID: nil,
+                            profileIssues: issues,
+                            plan: fallbackPlan,
                             sourceApp: sourceApp,
-                            destination: destination,
-                            guardAssessment: guardAssessment,
-                            alreadyOrdered: self.profileProvider == nil
+                            alreadyOrdered: self.profileProvider == nil,
+                            isFailedAutoRoute: true
                         )
                     }
                 }
             }
             return
         }
-        let baseIssues = available.snapshot.issues + (decision.issue.map { [$0] } ?? [])
-        let guardIssues: [String] = (decision.profile != nil && shouldPauseAutoRoute)
-            ? ["Saved route paused by phishing guard."]
-            : []
+        let issues = Self.chooserIssues(profileIssues: available.snapshot.issues, plan: plan)
         presentChooser(
             url,
             profiles: available.snapshot.profiles,
-            issues: baseIssues + guardIssues,
-            baseIssues: baseIssues,
-            suggestedProfileID: suggestedProfileID,
+            issues: issues,
+            profileIssues: available.snapshot.issues,
+            plan: plan,
             sourceApp: sourceApp,
-            destination: destination,
-            guardAssessment: guardAssessment,
             alreadyOrdered: profileProvider == nil,
-            matchedProfileAvailable: decision.profile != nil,
-            matchedRuleKind: decision.matchedRuleKind,
+            isFailedAutoRoute: false,
             tStart: tStart,
             profilesMs: profilesMs,
             rulesMs: rulesMs,
@@ -631,29 +957,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private static func shouldPauseAutoRoute(
-        assessment: PhishingAssessment,
-        matchedRuleKind: RoutingMatchKind?
-    ) -> Bool {
-        if assessment.level == .danger { return true }
-        if assessment.level >= .warn, let kind = matchedRuleKind, kind != .host {
-            return true
+    private static func chooserIssues(profileIssues: [String], plan: RoutePlan) -> [String] {
+        var issues = profileIssues
+        if let planIssue = plan.issue {
+            issues.append(planIssue)
         }
-        return false
+        if plan.pausedByGuard {
+            if plan.matchedRule?.kind == .urlAccount,
+               let dest = plan.destination,
+               !URLAccountExtractor.isTrustedAutoRouteHost(dest.url),
+               plan.guardAssessment.level < .warn,
+               !plan.guardAssessment.hasFirstVisit {
+                issues.append("Account auto-route paused on untrusted host.")
+            } else {
+                issues.append("Saved route paused by phishing guard.")
+            }
+        }
+        return issues
     }
 
     private func presentChooser(
         _ url: URL,
         profiles: [BrowserProfile],
         issues: [String],
-        baseIssues: [String]? = nil,
-        suggestedProfileID: String? = nil,
+        profileIssues: [String]? = nil,
+        plan: RoutePlan,
         sourceApp: SourceApp? = nil,
-        destination: RoutingDestination? = nil,
-        guardAssessment: PhishingAssessment? = nil,
         alreadyOrdered: Bool = false,
-        matchedProfileAvailable: Bool = false,
-        matchedRuleKind: RoutingMatchKind? = nil,
+        isFailedAutoRoute: Bool = false,
         tStart: UInt64 = 0,
         profilesMs: Double = 0,
         rulesMs: Double = 0,
@@ -661,14 +992,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         profileCache: PerfTimer.CacheState = .miss
     ) {
         let tBegin = tStart == 0 ? timer.now() : tStart
-        let resolved = destination ?? SafeLinkRouting.destination(for: url)
-        let assessment = guardAssessment ?? phishingGuard.evaluate(
-            url: url,
-            resolvedDestination: resolved,
-            rules: ruleStore.load(),
-            seenStore: seenDomainStore,
-            isEnabled: guardSettings.isEnabled
-        )
+        let resolved = plan.destination
+        let assessment = plan.guardAssessment
         let tDestStart = timer.now()
         if let fallbackObserver {
             fallbackObserver(url, issues)
@@ -690,13 +1015,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             )
             return
         }
-        let suggestionForDisplay: String? = assessment.level == .danger ? nil : suggestedProfileID
+        let promotionsForDisplay: [PromotedProfile] = assessment.level == .danger ? [] : plan.promotedProfiles
         let destinations = DestinationPresentation.destinations(
             for: url,
             profiles: profiles,
             resolvedDestination: resolved,
             alreadyOrdered: alreadyOrdered,
-            suggestedProfileID: suggestionForDisplay,
+            promotedProfiles: promotionsForDisplay,
             notionInstalled: notionAvailable
         )
         let tDestEnd = timer.now()
@@ -720,17 +1045,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        let effectiveSuggestion: String? = {
-            guard let suggestionForDisplay,
-                  case .browser(let first) = destinations.first,
-                  first.id == suggestionForDisplay else { return nil }
-            return suggestionForDisplay
-        }()
-
+        let effectivePromotions = Self.visiblePromotions(promotionsForDisplay, in: destinations)
         let onSettings: @MainActor () -> Void = { [weak self] in self?.showSettings() }
-        let onChoose: @MainActor (ChooserWindowController, ChooserDestination) -> Void = { [weak self] controller, dest in
-            self?.launch(url, in: dest, from: controller, registrableDomain: assessment.registrableDomain)
-        }
+        let onChoose = makeChooseHandler(
+            url: url,
+            plan: plan,
+            displayedPromotions: effectivePromotions,
+            sourceApp: sourceApp,
+            isFailedAutoRoute: isFailedAutoRoute
+        )
         let onClosed: @MainActor (ChooserWindowController) -> Void = { [weak self] controller in
             self?.chooserDidClose(controller)
         }
@@ -744,7 +1067,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 url: url,
                 destinations: destinations,
                 issues: issues,
-                suggestedProfileID: effectiveSuggestion,
+                promotedProfiles: effectivePromotions,
                 sourceApp: sourceApp,
                 guardAssessment: assessment,
                 settings: onSettings,
@@ -757,7 +1080,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 url: url,
                 destinations: destinations,
                 issues: issues,
-                suggestedProfileID: effectiveSuggestion,
+                promotedProfiles: effectivePromotions,
                 sourceApp: sourceApp,
                 guardAssessment: assessment,
                 settings: onSettings,
@@ -773,13 +1096,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         activeChooserContext = ActiveChooserContext(
             url: url,
             profiles: profiles,
-            baseIssues: baseIssues ?? issues,
-            suggestedProfileID: suggestedProfileID,
+            profileIssues: profileIssues ?? issues,
             sourceApp: sourceApp,
-            destination: resolved,
             alreadyOrdered: alreadyOrdered,
-            matchedProfileAvailable: matchedProfileAvailable,
-            matchedRuleKind: matchedRuleKind
+            isFailedAutoRoute: isFailedAutoRoute
         )
         NSApp.activate(ignoringOtherApps: true)
         controller.present()
@@ -804,11 +1124,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
     }
 
+    private static func visiblePromotions(
+        _ candidates: [PromotedProfile],
+        in destinations: [ChooserDestination]
+    ) -> [PromotedProfile] {
+        guard !candidates.isEmpty else { return [] }
+        let displayedProfileIDs = Set(destinations.compactMap { dest -> String? in
+            if case .browser(let profile) = dest { return profile.id }
+            return nil
+        })
+        return candidates.filter { displayedProfileIDs.contains($0.profileID) }
+    }
+
+    private func makeChooseHandler(
+        url: URL,
+        plan: RoutePlan,
+        displayedPromotions: [PromotedProfile],
+        sourceApp: SourceApp?,
+        isFailedAutoRoute: Bool
+    ) -> @MainActor (ChooserWindowController, ChooserDestination) -> Void {
+        { [weak self] controller, dest in
+            self?.launch(
+                url,
+                in: dest,
+                from: controller,
+                plan: plan,
+                displayedPromotions: displayedPromotions,
+                sourceApp: sourceApp,
+                isFailedAutoRoute: isFailedAutoRoute
+            )
+        }
+    }
+
     private func launch(
         _ url: URL,
         in destination: ChooserDestination,
         from controller: ChooserWindowController,
-        registrableDomain: String? = nil
+        plan: RoutePlan,
+        displayedPromotions: [PromotedProfile],
+        sourceApp: SourceApp?,
+        isFailedAutoRoute: Bool
     ) {
         guard chooserController === controller, controller.beginLaunch() else { return }
         guard launchGate.begin(controller.requestID) else {
@@ -821,6 +1176,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         LaunchMetrics.pendingOrderOutMs = PerfTimer.ms(from: tOrderOutStart, to: timer.now())
         defer { LaunchMetrics.pendingOrderOutMs = 0 }
 
+        let registrableDomain = plan.guardAssessment.registrableDomain
         let completion: @MainActor (Result<Void, Error>) -> Void = { [weak self] result in
             guard let self,
                   self.chooserController === controller,
@@ -830,6 +1186,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             case .success:
                 if let registrableDomain, !registrableDomain.isEmpty {
                     self.seenDomainStore.record(registrableDomain: registrableDomain)
+                }
+                if !url.isFileURL,
+                   MailtoLink.parse(url) == nil,
+                   let resolved = plan.destination {
+                    let effectiveAssessment = controller.currentGuardAssessment
+                    if case .browser(let profile) = destination,
+                       !plan.isNotionPage,
+                       plan.matchedRule == nil,
+                       !isFailedAutoRoute,
+                       effectiveAssessment.level <= .info {
+                        self.smartPicksStore.recordPick(for: resolved.url, profileID: profile.id)
+                    }
+                    let chosenID: String = switch destination {
+                    case .notion: "notion"
+                    case .browser(let profile): profile.id
+                    }
+                    let guardPaused = isFailedAutoRoute || plan.pausedByGuard || (plan.matchedRule != nil && plan.autoRouteProfile == nil) || effectiveAssessment.level >= .warn || plan.isNotionPage
+                    self.linkHistoryStore.recordOpen(
+                        url: resolved.url,
+                        mode: "chooser",
+                        sourceApp: sourceApp?.name,
+                        chosenProfileID: chosenID,
+                        promotedProfileIDs: displayedPromotions.map(\.profileID),
+                        promotionSource: plan.promotionSource,
+                        matchedRuleKind: plan.matchedRule?.kind,
+                        guardPaused: guardPaused
+                    )
                 }
                 self.focusHandedToBrowser = true
                 controller.dismiss()
@@ -870,39 +1253,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func reevaluateActiveChooserAfterSettings() {
-        guard let chooser = chooserController else { return }
+        guard let chooser = chooserController, !chooser.isLaunching else { return }
         if let ctx = activeChooserContext {
-            let newAssessment = phishingGuard.evaluate(
-                url: ctx.url,
-                resolvedDestination: ctx.destination,
-                rules: ruleStore.load(),
-                seenStore: seenDomainStore,
-                isEnabled: guardSettings.isEnabled
+            let plan = RoutePlanner.evaluate(
+                for: ctx.url,
+                profiles: ctx.profiles,
+                ruleStore: ruleStore,
+                guardSettings: guardSettings,
+                seenDomainStore: seenDomainStore,
+                phishingGuard: phishingGuard,
+                smartPicksStore: smartPicksStore
             )
-            let suggestionForDisplay: String? = newAssessment.level == .danger ? nil : ctx.suggestedProfileID
+            let promotionsForDisplay: [PromotedProfile] = (plan.guardAssessment.level == .danger || ctx.isFailedAutoRoute)
+                ? []
+                : plan.promotedProfiles
             let destinations = DestinationPresentation.destinations(
                 for: ctx.url,
                 profiles: ctx.profiles,
-                resolvedDestination: ctx.destination,
+                resolvedDestination: plan.destination,
                 alreadyOrdered: ctx.alreadyOrdered,
-                suggestedProfileID: suggestionForDisplay,
+                promotedProfiles: promotionsForDisplay,
                 notionInstalled: notionAvailable
             )
-            let effectiveSuggestion: String? = {
-                guard let suggestionForDisplay,
-                      case .browser(let first) = destinations.first,
-                      first.id == suggestionForDisplay else { return nil }
-                return suggestionForDisplay
-            }()
-            let pausedByGuard = ctx.matchedProfileAvailable && Self.shouldPauseAutoRoute(
-                assessment: newAssessment,
-                matchedRuleKind: ctx.matchedRuleKind
-            )
-            let issues = ctx.baseIssues + (pausedByGuard ? ["Saved route paused by phishing guard."] : [])
+            let effectivePromotions = Self.visiblePromotions(promotionsForDisplay, in: destinations)
+            let issues = Self.chooserIssues(profileIssues: ctx.profileIssues, plan: plan)
             let onSettings: @MainActor () -> Void = { [weak self] in self?.showSettings() }
-            let onChoose: @MainActor (ChooserWindowController, ChooserDestination) -> Void = { [weak self] controller, dest in
-                self?.launch(ctx.url, in: dest, from: controller, registrableDomain: newAssessment.registrableDomain)
-            }
+            let onChoose = makeChooseHandler(
+                url: ctx.url,
+                plan: plan,
+                displayedPromotions: effectivePromotions,
+                sourceApp: ctx.sourceApp,
+                isFailedAutoRoute: ctx.isFailedAutoRoute
+            )
             let onClosed: @MainActor (ChooserWindowController) -> Void = { [weak self] controller in
                 self?.chooserDidClose(controller)
             }
@@ -910,14 +1292,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 url: ctx.url,
                 destinations: destinations,
                 issues: issues,
-                suggestedProfileID: effectiveSuggestion,
+                promotedProfiles: effectivePromotions,
                 sourceApp: ctx.sourceApp,
-                guardAssessment: newAssessment,
+                guardAssessment: plan.guardAssessment,
                 settings: onSettings,
                 choose: onChoose,
                 closed: onClosed
             )
-            startDomainAgeCheckIfNeeded(for: newAssessment, controller: chooser)
+            startDomainAgeCheckIfNeeded(for: plan.guardAssessment, controller: chooser)
         } else if let ctx = activeMailtoContext {
             let newAssessment = phishingGuard.evaluate(mailto: ctx.mailto, isEnabled: guardSettings.isEnabled)
             let onChoose: @MainActor (ChooserWindowController, MailtoDestination) -> Void = { [weak self] controller, dest in
@@ -986,7 +1368,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let controller = SettingsWindowController(
             store: ruleStore,
             profiles: availableProfilesWithMetrics().snapshot.profiles,
-            guardSettings: guardSettings
+            guardSettings: guardSettings,
+            historySettings: historySettings,
+            smartPicksStore: smartPicksStore,
+            linkHistoryStore: linkHistoryStore
         ) { [weak self] in
             guard let self else { return }
             self.settingsController = nil
@@ -998,13 +1383,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             else if let failure = self.deferredFailure {
                 self.deferredFailure = nil
+                let fallbackPlan = RoutePlan(
+                    url: failure.url,
+                    destination: failure.plan.destination,
+                    matchedRule: failure.plan.matchedRule,
+                    autoRouteProfile: nil,
+                    issue: failure.plan.issue,
+                    guardAssessment: failure.plan.guardAssessment,
+                    pausedByGuard: failure.plan.pausedByGuard,
+                    promotedProfiles: [],
+                    promotionSource: nil,
+                    isNotionPage: failure.plan.isNotionPage,
+                    rulesMs: failure.plan.rulesMs,
+                    guardMs: failure.plan.guardMs
+                )
                 self.presentChooser(
                     failure.url,
                     profiles: failure.profiles,
                     issues: failure.issues,
-                    suggestedProfileID: nil,
+                    profileIssues: failure.issues,
+                    plan: fallbackPlan,
                     sourceApp: failure.sourceApp,
-                    alreadyOrdered: self.profileProvider == nil
+                    alreadyOrdered: self.profileProvider == nil,
+                    isFailedAutoRoute: true
                 )
             } else { self.presentNextIfNeeded(); self.hideIfIdle() }
         }

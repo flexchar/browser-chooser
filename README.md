@@ -31,6 +31,7 @@ You need macOS 13 and Xcode, or the Swift toolchain, because the command builds 
 - Offers local Chrome and Microsoft Edge profiles plus Safari for `http` and `https` links and local HTML files. HTML files always open the chooser, even when their path contains a saved routing domain. Other custom app schemes stay with their own handlers.
 - Shows the destination above the list, with the registrable domain in bold and the path or query dimmed under it, and the full URL in a tooltip. Wrapped Microsoft Safe Links show the embedded destination marked as wrapped. Click a row, press `1` to `9`, press Return for the highlighted row, or press Escape to cancel.
 - Highlights a suggested profile at the top with a "suggested" marker when built-in keywords match the decoded URL and no routing rule applies. Hints never auto-open, and saved routing rules always win.
+- Learns which profiles you pick for unmatched links (smart list, using salted SHA-256 site/account hashes in local preferences) and bubbles up to two learned profiles (`usual` and `used`) to the top of the chooser without auto-opening. Can be toggled or cleared in Settings.
 - Handles `mailto:` links with a dedicated chooser beside the pointer: copy the address by default (Return or `1`), or hand the link to installed Proton Mail, Apple Mail, Gmail in Personal Edge, or Outlook. Missing apps are hidden. Set the Gmail account with `defaults write dk.lvc.browserchooser gmailAuthUser you@example.com`; without it Gmail uses your first signed-in account.
 - Puts Personal Edge first, then JOE, Lumifone, Heat Harmony, PadelYard and LVC Chrome when those profiles are available. Other profiles keep their discovered order, and DS-TTA Chrome goes last.
 - Stays running in the background without a Dock icon or Cmd-Tab entry, so the chooser opens in about 0.15 s. A pick hands the link straight to the running browser, which comes to the front in about 0.2-0.3 s.
@@ -51,6 +52,8 @@ For broader routing, choose **Domain in URL** in Settings and enter a domain suc
 
 For the loosest match, choose **Text anywhere in URL** and enter a word such as `joejuice`. Any link whose decoded text contains it matches, including `joejuice.sharepoint.com`, `joejuice-my.sharepoint.com` and `name@joejuice.com`. Host and Domain in URL rules win over it. On the command line, use `--url-text` instead of `--url-domain`.
 
+To route links for a specific signed-in account (for example `authuser=`, `login_hint=`, or `email=` on HTTPS Google Workspace or OAuth links) without routing the entire domain, choose **Account in URL (authuser / login_hint)** in Settings or pass `--url-account` on the command line. Account rules take priority over host rules on HTTPS links, require exact unambiguous matches, auto-open only on trusted identity/Workspace HTTPS hosts, and open the chooser everywhere else.
+
 [Microsoft Safe Links](https://learn.microsoft.com/en-us/defender-office-365/safe-links-about) may wrap a web link for checking when you click it. For a recognized HTTPS Safe Link, Browser Chooser checks its embedded HTTP/HTTPS destination against these same routing rules. A wrapped link to `work.example.com` can follow that rule, but the original Safe Link opens in the selected browser, keeping Microsoft's check in the path. A wrapped Notion page also opens in a browser, never directly in the Notion app. Other Outlook links get no special route. Unrecognized wrappers are treated like ordinary links; malformed recognized Safe Links and links without a matching rule open the chooser. There's no catch-all Outlook rule, and the wrapper, email data, and tracking parameters aren't saved or logged.
 
 Once you've built the app, there's a command line path too:
@@ -60,11 +63,13 @@ APP='build/Browser Chooser.app/Contents/MacOS/BrowserChooser'
 "$APP" --add-rule work.example.com --profile chrome:Default
 "$APP" --add-rule github.com --path-prefix /acme --profile chrome:Default
 "$APP" --add-rule personal.example.com --url-domain --profile edge:Default
+"$APP" --add-rule team@example.com --url-account --profile "chrome:Profile 3"
 "$APP" --explain-route https://github.com/acme/repo
 "$APP" --explain-route '/path/to/report.html'
+"$APP" --history-report --days 7
 ```
 
-`--explain-route` is a dry run and doesn't open a browser. It reports `chooser` for a local HTML file. `"$APP" --settings` opens Settings.
+`--explain-route` is a dry run and doesn't open a browser; it matches the app's full rule, guard, and smart-list evaluation and reports `chooser` for a local HTML file. `--history-report [--days 1..7] [--json]` reads the opt-in 7-day local link log (off by default; enable in Settings) and lists auto-route candidates and split sites. `"$APP" --settings` opens Settings.
 
 ## Phishing guard
 
@@ -78,7 +83,7 @@ You can toggle the guard in Settings. An optional online check (off by default) 
 
 ## Where settings live
 
-The installed app uses `UserDefaults.standard` for the `dk.lvc.browserchooser` application domain, normally stored at `~/Library/Preferences/dk.lvc.browserchooser.plist`. The `routingRules.v1` key holds JSON-encoded data: each rule saves a `host` (also used for a Domain in URL rule), an optional `pathPrefix`, a browser/profile directory `profileID`, an `enabled` flag, and an optional `matchKind`. Older rules without `matchKind` remain exact-host rules. Rules don't save email addresses, full URLs, query strings, fragments, cookies, or credentials. They stay local and aren't uploaded to GitHub.
+The installed app uses `UserDefaults.standard` for the `dk.lvc.browserchooser` application domain, normally stored at `~/Library/Preferences/dk.lvc.browserchooser.plist`. The `routingRules.v1` key holds JSON-encoded data: each rule saves a `host` (also used for Domain in URL, Text in URL, and Account in URL rules), an optional `pathPrefix`, a browser/profile directory `profileID`, an `enabled` flag, and an optional `matchKind`. Older rules without `matchKind` remain exact-host rules. Learned smart-list scores live under `smartPicks.v1` keyed by salted SHA-256 hashes (never plaintext hosts or emails). When the optional 7-day link log is turned on in Settings (`historyLog.enabled`), sanitized entries (normalized host, allowlisted HTTPS `accountHint`, `sourceApp`, and chosen profile — never full URLs, paths, or query tokens) are written with `0600` permissions to `~/Library/Application Support/BrowserChooser/open-history.jsonl`, excluded from backups, auto-pruned past 7 days, and deleted immediately if you turn logging off. Everything stays local and is never uploaded to GitHub.
 
 An enabled exact-host rule matches that host for both HTTP and HTTPS links, and its path prefix if set. Links without a matching enabled rule open the chooser. If the browser or saved profile directory isn't available, the chooser opens with a warning. App updates keep the same preferences; when moving to another Mac, check the profile IDs because its browser directories may differ.
 

@@ -335,7 +335,7 @@ final class BrowserChooserTests: XCTestCase {
         let settings = SettingsWindowController(store: store, profiles: [BrowserProfile(browser: .safari, directory: nil, name: "Safari")], closed: {})
         XCTAssertEqual(settings.window?.title, "Routing settings")
         XCTAssertEqual(store.load().count, 1)
-        XCTAssertEqual(settings.window?.contentLayoutRect.size, NSSize(width: 560, height: 520))
+        XCTAssertEqual(settings.window?.contentLayoutRect.size, NSSize(width: 560, height: 640))
         settings.beginEditingRule(at: 0)
         XCTAssertNil(settings.selectedProfileID)
         XCTAssertNotNil(settings.validationMessage)
