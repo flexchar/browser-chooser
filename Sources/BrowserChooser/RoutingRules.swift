@@ -74,9 +74,20 @@ enum URLAccountExtractor {
     /// Extracts a single unambiguous normalized email from allowlisted query params (and one nested `continue` URL) on HTTPS links.
     /// Rejects conflicting emails or mixed numeric/malformed account selectors.
     static func extractAccount(from url: URL) -> String? {
+        extractAccount(from: url, restrictToTrustedHosts: false)
+    }
+
+    /// Strict variant for smart-list learning/lookup and link history: requires both the outer URL host and any nested `continue` host
+    /// to belong to `trustedAutoRouteHosts`, preventing open redirects or arbitrary sites from supplying account hints.
+    static func extractTrustedAccount(from url: URL) -> String? {
+        extractAccount(from: url, restrictToTrustedHosts: true)
+    }
+
+    private static func extractAccount(from url: URL, restrictToTrustedHosts: Bool) -> String? {
         guard url.scheme?.lowercased() == "https",
               let rawHost = url.host,
-              RuleRouting.normalizedHost(rawHost) != nil,
+              let normalizedHost = RuleRouting.normalizedHost(rawHost),
+              (!restrictToTrustedHosts || trustedAutoRouteHosts.contains(normalizedHost)),
               let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
               !items.isEmpty else {
             return nil
@@ -92,8 +103,15 @@ enum URLAccountExtractor {
                   let nestedURL = URL(string: rawContinue),
                   nestedURL.scheme?.lowercased() == "https",
                   let nestedRawHost = nestedURL.host,
-                  RuleRouting.normalizedHost(nestedRawHost) != nil,
+                  let nestedNormalizedHost = RuleRouting.normalizedHost(nestedRawHost),
                   let nestedItems = URLComponents(url: nestedURL, resolvingAgainstBaseURL: false)?.queryItems else {
+                continue
+            }
+            if restrictToTrustedHosts && !trustedAutoRouteHosts.contains(nestedNormalizedHost) {
+                // Allow a benign OAuth continue URL with no account params, but reject any untrusted continue that carries an account selector.
+                if nestedItems.contains(where: { allowlistedParams.contains($0.name.lowercased()) && !($0.value ?? "").isEmpty }) {
+                    return nil
+                }
                 continue
             }
             collectAllowlistedAccounts(from: nestedItems, into: &accounts, sawNonEmailSelector: &sawNonEmailSelector)

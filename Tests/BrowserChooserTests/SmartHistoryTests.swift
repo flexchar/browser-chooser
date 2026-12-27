@@ -299,7 +299,7 @@ final class SmartHistoryTests: XCTestCase {
         let docsWithAccount = URL(string: "https://docs.google.com/d/1?authuser=team@studio.example")!
         let bareDocs = URL(string: "https://docs.google.com/d/2")!
         XCTAssertEqual(LinkKeyExtractor.primaryKey(for: docsWithAccount), LinkKey(kind: .account, rawValue: "team@studio.example"))
-        XCTAssertEqual(LinkKeyExtractor.lookupKeys(for: docsWithAccount).map(\.canonical), ["account:team@studio.example", "host:docs.google.com"])
+        XCTAssertEqual(LinkKeyExtractor.lookupKeys(for: docsWithAccount).map(\.canonical), ["account.v2:team@studio.example", "host:docs.google.com"])
         XCTAssertEqual(LinkKeyExtractor.primaryKey(for: bareDocs), LinkKey(kind: .host, rawValue: "docs.google.com"))
 
         store.recordPick(for: docsWithAccount, profileID: studio.id)
@@ -568,7 +568,8 @@ final class SmartHistoryTests: XCTestCase {
             guardSettings: guardSettings,
             seenDomainStore: seenStore,
             phishingGuard: .shared,
-            smartPicksStore: smartPicks
+            smartPicksStore: smartPicks,
+            sourceApp: nil
         )
         XCTAssertNil(plan.autoRouteProfile)
         XCTAssertEqual(plan.promotionSource, .smart)
@@ -1010,7 +1011,8 @@ final class SmartHistoryTests: XCTestCase {
             guardSettings: guardSettings,
             seenDomainStore: seenStore,
             phishingGuard: .shared,
-            smartPicksStore: store
+            smartPicksStore: store,
+            sourceApp: nil
         )
         XCTAssertTrue(plan.promotedProfiles.isEmpty, "Unseen untrusted host must not promote account smart pick")
     }
@@ -1120,5 +1122,520 @@ final class SmartHistoryTests: XCTestCase {
         view.activateRow(at: 0)
 
         XCTAssertTrue(smartPicks.promotedProfiles(for: target, profiles: [safari]).isEmpty, "Late RDAP warn must prevent training smart picks")
+    }
+
+    // MARK: - Source-App Disambiguation (host+app), Account Trust Isolation & Optional Telemetry
+
+    @MainActor
+    func testSourceAppResolverMarksSenderVsFrontmostAndCanonicalKeyRules() {
+        let senderInfo = RunningAppInfo(pid: 42, name: "Claude", bundleIdentifier: "com.anthropic.claudefordesktop", bundleURL: nil)
+        let frontInfo = RunningAppInfo(pid: 99, name: "Finder", bundleIdentifier: "com.apple.finder", bundleURL: nil)
+
+        let senderDesc = NSAppleEventDescriptor(descriptorType: DescType(typeKernelProcessID), bytes: [42, 0, 0, 0], length: 4)!
+        let senderResolver = SourceAppResolver(
+            currentPID: 1,
+            currentBundleIdentifier: "dk.lvc.browserchooser",
+            appForPID: { $0 == 42 ? senderInfo : nil },
+            frontmostApp: { frontInfo }
+        )
+        let resolvedSender = senderResolver.resolve { kw in kw == AEKeyword(keySenderPIDAttr) ? senderDesc : nil }
+        XCTAssertEqual(resolvedSender?.resolution, .eventSender)
+        XCTAssertEqual(resolvedSender?.isSenderResolved, true)
+        XCTAssertEqual(SourceAppKey.canonical(for: resolvedSender), "bundle:com.anthropic.claudefordesktop")
+
+        let frontmostResolver = SourceAppResolver(
+            currentPID: 1,
+            currentBundleIdentifier: "dk.lvc.browserchooser",
+            appForPID: { _ in nil },
+            frontmostApp: { frontInfo }
+        )
+        let resolvedFront = frontmostResolver.resolve { _ in nil }
+        XCTAssertEqual(resolvedFront?.resolution, .frontmostFallback)
+        XCTAssertEqual(resolvedFront?.isSenderResolved, false)
+        XCTAssertNil(SourceAppKey.canonical(for: resolvedFront), "Frontmost fallback must never produce a smart-list key")
+
+        XCTAssertEqual(SourceAppKey.canonicalBundleID("  COM.Example.App_1-beta  "), "bundle:com.example.app_1-beta")
+        XCTAssertNil(SourceAppKey.canonicalBundleID(nil))
+        XCTAssertNil(SourceAppKey.canonicalBundleID("   "))
+        XCTAssertNil(SourceAppKey.canonicalBundleID("--unknown"))
+        XCTAssertNil(SourceAppKey.canonicalBundleID("nodot"))
+        XCTAssertNil(SourceAppKey.canonicalBundleID("bad bundle id"))
+        XCTAssertNil(SourceAppKey.canonicalBundleID("com.example/slash"))
+        XCTAssertNil(SourceAppKey.canonicalBundleID(String(repeating: "a", count: 161)))
+        XCTAssertNil(SourceAppKey.canonical(for: SourceApp(name: "Display Only", bundleIdentifier: nil, bundleURL: nil, resolution: .eventSender)))
+    }
+
+    func testHostAppSplitSiteDisambiguationAndAntiShadowing() {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let guardSettings = PhishingGuardSettings(defaults: defaults)
+        let historySettings = HistorySettings(defaults: defaults)
+        let clock = TestClock(Date(timeIntervalSince1970: 1_800_000_000))
+        let store = SmartPicksStore(defaults: defaults, guardSettings: guardSettings, historySettings: historySettings, now: { clock.now })
+
+        let edge = BrowserProfile(browser: .edge, directory: "Default", name: "Personal")
+        let joe = BrowserProfile(browser: .chrome, directory: "Default", name: "JOE")
+        let profiles = [edge, joe]
+
+        let claude = SourceApp(name: "Claude", bundleIdentifier: "com.anthropic.claudefordesktop", bundleURL: nil, resolution: .eventSender)
+        let t3 = SourceApp(name: "T3 Code", bundleIdentifier: "com.t3.code", bundleURL: nil, resolution: .eventSender)
+        let slack = SourceApp(name: "Slack", bundleIdentifier: "com.tinyspeck.slackmacgap", bundleURL: nil, resolution: .eventSender)
+        let frontmostT3 = SourceApp(name: "T3 Code", bundleIdentifier: "com.t3.code", bundleURL: nil, resolution: .frontmostFallback)
+        let localURL = URL(string: "http://localhost:3000/")!
+
+        // Build established host winner: Edge (score ~2.0 from T3 sender).
+        store.recordPick(for: localURL, profileID: edge.id, sourceApp: t3)
+        clock.advance(by: 1)
+        store.recordPick(for: localURL, profileID: edge.id, sourceApp: t3)
+        clock.advance(by: 1)
+
+        // Single stray pick from Claude (score 1.0 < 1.5) must NOT dethrone established host winner (>= 1.5).
+        store.recordPick(for: localURL, profileID: joe.id, sourceApp: claude)
+        clock.advance(by: 1)
+
+        let afterOneClaude = store.promotedResult(for: localURL, profiles: profiles, sourceApp: claude)
+        XCTAssertEqual(afterOneClaude.matchKind, .host)
+        XCTAssertEqual(afterOneClaude.profiles, [
+            PromotedProfile(profileID: edge.id, badge: .usual),
+            PromotedProfile(profileID: joe.id, badge: .used)
+        ])
+
+        // Second pick from Claude (score ~2.0 >= 1.5) flips slot 1 to JOE and backfills slot 2 with Edge from host:.
+        store.recordPick(for: localURL, profileID: joe.id, sourceApp: claude)
+        clock.advance(by: 1)
+
+        let afterTwoClaude = store.promotedResult(for: localURL, profiles: profiles, sourceApp: claude)
+        XCTAssertEqual(afterTwoClaude.matchKind, .hostApp)
+        XCTAssertEqual(afterTwoClaude.profiles, [
+            PromotedProfile(profileID: joe.id, badge: .usual),
+            PromotedProfile(profileID: edge.id, badge: .used)
+        ])
+
+        // T3 still sees Edge first, JOE second.
+        let t3Result = store.promotedResult(for: localURL, profiles: profiles, sourceApp: t3)
+        XCTAssertEqual(t3Result.matchKind, .hostApp)
+        XCTAssertEqual(t3Result.profiles, [
+            PromotedProfile(profileID: edge.id, badge: .usual),
+            PromotedProfile(profileID: joe.id, badge: .used)
+        ])
+
+        // Unknown sender app falls back cleanly to host: (Edge and JOE tied at ~2.0; JOE is more recent).
+        let slackResult = store.promotedResult(for: localURL, profiles: profiles, sourceApp: slack)
+        XCTAssertEqual(slackResult.matchKind, .host)
+        XCTAssertEqual(slackResult.profiles.first?.profileID, joe.id)
+
+        // Frontmost fallback must neither look up host+app nor write it.
+        let frontLookup = store.promotedResult(for: localURL, profiles: profiles, sourceApp: frontmostT3)
+        XCTAssertEqual(frontLookup.matchKind, .host)
+
+        let newHost = URL(string: "https://frontmost-test.example/")!
+        store.recordPick(for: newHost, profileID: joe.id, sourceApp: frontmostT3)
+        let afterFront = store.promotedResult(for: newHost, profiles: profiles, sourceApp: t3)
+        XCTAssertEqual(afterFront.matchKind, .host, "Frontmost fallback write must only record host:, never host+app:")
+    }
+
+    func testTrustedAccountIsolationAcrossExtractorSmartPicksHistoryAndReport() throws {
+        // Trusted outer host with untrusted continue host must NOT extract a trusted account.
+        let trustedWithBadContinue = URL(string: "https://accounts.google.com/ServiceLogin?continue=https%3A%2F%2Fevil.example%2F%3Femail%3Dteam%2540studio.example")!
+        XCTAssertNil(URLAccountExtractor.extractTrustedAccount(from: trustedWithBadContinue))
+
+        // Outer valid login_hint + untrusted continue carrying conflicting account must reject (return nil).
+        let outerWithBadContinueAccount = URL(string: "https://accounts.google.com/ServiceLogin?login_hint=a@studio.example&continue=https%3A%2F%2Fevil.example%2F%3Femail%3Db%2540studio.example")!
+        XCTAssertNil(URLAccountExtractor.extractTrustedAccount(from: outerWithBadContinueAccount))
+
+        // Outer valid login_hint + benign continue with no account params still succeeds.
+        let outerWithBenignContinue = URL(string: "https://accounts.google.com/ServiceLogin?login_hint=a@studio.example&continue=https%3A%2F%2Fexample.org%2Fdone")!
+        XCTAssertEqual(URLAccountExtractor.extractTrustedAccount(from: outerWithBenignContinue), "a@studio.example")
+
+        // Saved account rule auto-route must pause on trusted outer host with untrusted continue carrying account param.
+        let paused = RoutePlanner.shouldPauseAutoRoute(
+            assessment: PhishingAssessment(signals: [], registrableDomain: "google.com"),
+            matchedRuleKind: .urlAccount,
+            destination: RoutingDestination(url: trustedWithBadContinue, isSafeLink: false)
+        )
+        XCTAssertTrue(paused, "Account auto-route must pause when nested continue host is untrusted and carries an account param")
+
+        let trustedWithTrustedContinue = URL(string: "https://accounts.google.com/ServiceLogin?continue=https%3A%2F%2Fmail.google.com%2F%3Fauthuser%3Dteam%2540studio.example")!
+        XCTAssertEqual(URLAccountExtractor.extractTrustedAccount(from: trustedWithTrustedContinue), "team@studio.example")
+
+        let untrustedHost = URL(string: "https://evil.example/?email=team@studio.example")!
+        XCTAssertNil(URLAccountExtractor.extractTrustedAccount(from: untrustedHost))
+
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let guardSettings = PhishingGuardSettings(defaults: defaults)
+        let historySettings = HistorySettings(defaults: defaults)
+        let smartPicks = SmartPicksStore(defaults: defaults, guardSettings: guardSettings, historySettings: historySettings)
+        let safari = BrowserProfile(browser: .safari, directory: nil, name: "Safari")
+
+        // Recording on untrusted host with ?email= must NOT pollute account.v2:<email> even if allowAccountKey is true.
+        smartPicks.recordPick(for: untrustedHost, profileID: safari.id, sourceApp: nil, allowAccountKey: true)
+        let trustedDocs = URL(string: "https://docs.google.com/d/1?authuser=team@studio.example")!
+        XCTAssertTrue(smartPicks.promotedProfiles(for: trustedDocs, profiles: [safari], sourceApp: nil, allowAccountKey: true).isEmpty)
+
+        // LinkHistoryStore must not log accountHint on untrusted host.
+        let rootDir = FileManager.default.temporaryDirectory.appendingPathComponent("acct-iso-\(UUID().uuidString)", isDirectory: true)
+        let historyFile = rootDir.appendingPathComponent("open-history.jsonl")
+        defer { try? FileManager.default.removeItem(at: rootDir) }
+        let historyStore = LinkHistoryStore(fileURL: historyFile, settings: historySettings)
+        historySettings.historyLogEnabled = true
+        historyStore.recordOpen(
+            url: untrustedHost,
+            mode: "chooser",
+            sourceApp: "T3 Code",
+            chosenProfileID: safari.id,
+            promotedProfileIDs: [],
+            promotionSource: nil,
+            matchedRuleKind: nil,
+            guardPaused: false
+        )
+        historyStore.recordOpen(
+            url: trustedWithTrustedContinue,
+            mode: "chooser",
+            sourceApp: "T3 Code",
+            chosenProfileID: safari.id,
+            promotedProfileIDs: [],
+            promotionSource: nil,
+            matchedRuleKind: nil,
+            guardPaused: false
+        )
+        historyStore.flushPendingWrites()
+        let logged = historyStore.loadEntries()
+        XCTAssertEqual(logged.count, 2)
+        XCTAssertNil(logged.first { $0.host == "evil.example" }?.accountHint)
+        XCTAssertEqual(logged.first { $0.host == "accounts.google.com" }?.accountHint, "team@studio.example")
+
+        // Legacy untrusted accountHint entries must NOT produce urlAccount recommendations in reports.
+        let nowTs = Date().timeIntervalSince1970
+        let legacyUntrusted = (0..<3).map { i in
+            LinkHistoryEntry(
+                timestamp: nowTs - Double(i * 60),
+                mode: "chooser",
+                host: "evil.example",
+                accountHint: "team@studio.example",
+                sourceApp: nil,
+                chosenProfileID: safari.id,
+                promotedProfileIDs: [],
+                promotionSource: nil,
+                matchedRuleKind: nil,
+                guardPaused: false
+            )
+        }
+        let report = LinkHistoryReport.generate(entries: legacyUntrusted, rules: [], profiles: [safari], days: 7, now: Date(timeIntervalSince1970: nowTs))
+        XCTAssertFalse(report.autoRouteCandidates.contains { $0.matchKind == "urlAccount" })
+    }
+
+    func testSmartPicksPrunedEntriesDeterministicPriorityAtSmallCaps() {
+        let safari = BrowserProfile(browser: .safari, directory: nil, name: "Safari")
+        let edge = BrowserProfile(browser: .edge, directory: "Default", name: "Personal")
+        let claude = SourceApp(name: "Claude", bundleIdentifier: "com.anthropic.claudefordesktop", bundleURL: nil, resolution: .eventSender)
+        let hostURL = URL(string: "https://captest.example/")!
+
+        for cap in [1, 2, 3] {
+            let (defaults, suite) = makeIsolatedDefaults()
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let guardSettings = PhishingGuardSettings(defaults: defaults)
+            let historySettings = HistorySettings(defaults: defaults)
+            let clock = TestClock(Date(timeIntervalSince1970: 1_800_000_000))
+            let store = SmartPicksStore(defaults: defaults, guardSettings: guardSettings, historySettings: historySettings, maxKeys: cap, now: { clock.now })
+
+            // Pre-fill with heavy unrelated keys.
+            for i in 1...3 {
+                let u = URL(string: "https://heavy\(i).example/")!
+                for _ in 0..<4 {
+                    clock.advance(by: 1)
+                    store.recordPick(for: u, profileID: edge.id, sourceApp: nil)
+                }
+            }
+            clock.advance(by: 1)
+            store.recordPick(for: hostURL, profileID: safari.id, sourceApp: claude)
+
+            let raw = defaults.data(forKey: SmartPicksStore.storageKey)!
+            let obj = try! JSONSerialization.jsonObject(with: raw) as! [String: Any]
+            let entries = obj["entries"] as! [String: Any]
+            XCTAssertLessThanOrEqual(entries.count, cap, "cap=\(cap) exceeded")
+
+            let result = store.promotedResult(for: hostURL, profiles: [edge, safari], sourceApp: claude)
+            XCTAssertEqual(result.profiles.first?.profileID, safari.id, "cap=\(cap) must preserve host pick")
+            if cap == 1 {
+                XCTAssertEqual(result.matchKind, .host, "cap=1 must prioritize host over host+app")
+            } else {
+                XCTAssertEqual(result.matchKind, .hostApp, "cap=\(cap) must retain both host and host+app")
+            }
+        }
+    }
+
+    func testLinkHistoryLegacyDecodeAndNewOptionalFields() throws {
+        let rootDir = FileManager.default.temporaryDirectory.appendingPathComponent("legacy-jsonl-\(UUID().uuidString)", isDirectory: true)
+        let storageDir = rootDir.appendingPathComponent("BrowserChooser", isDirectory: true)
+        let historyFile = storageDir.appendingPathComponent("open-history.jsonl")
+        defer { try? FileManager.default.removeItem(at: rootDir) }
+        try FileManager.default.createDirectory(at: storageDir, withIntermediateDirectories: true)
+
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let historySettings = HistorySettings(defaults: defaults)
+        historySettings.historyLogEnabled = true
+        let clock = TestClock(Date(timeIntervalSince1970: 1_800_000_000))
+
+        let legacyLine = #"{"timestamp":1799999900,"mode":"chooser","host":"legacy.example","accountHint":null,"sourceApp":"Claude","chosenProfileID":"edge:Default","promotedProfileIDs":[],"promotionSource":null,"matchedRuleKind":null,"guardPaused":false}"#
+        try (legacyLine + "\n").write(to: historyFile, atomically: true, encoding: .utf8)
+
+        let store = LinkHistoryStore(fileURL: historyFile, settings: historySettings, now: { clock.now })
+        store.recordOpen(
+            url: URL(string: "https://modern.example/")!,
+            mode: "chooser",
+            sourceApp: "Claude",
+            sourceAppBundleID: "  COM.Anthropic.ClaudeForDesktop ",
+            sourceAppResolvedBySender: true,
+            chosenProfileID: "chrome:Default",
+            promotedProfileIDs: ["chrome:Default"],
+            promotionSource: .smart,
+            smartMatchKind: .hostApp,
+            chosenRow: 0,
+            matchedRuleKind: nil,
+            guardPaused: false
+        )
+        store.flushPendingWrites()
+
+        let entries = store.loadEntries()
+        XCTAssertEqual(entries.count, 2, "Legacy line without new optional fields must remain decodable")
+        XCTAssertNil(entries[0].sourceAppBundleID)
+        XCTAssertNil(entries[0].sourceAppResolvedBySender)
+        XCTAssertNil(entries[0].smartMatchKind)
+        XCTAssertNil(entries[0].chosenRow)
+
+        XCTAssertEqual(entries[1].sourceAppBundleID, "com.anthropic.claudefordesktop")
+        XCTAssertEqual(entries[1].sourceAppResolvedBySender, true)
+        XCTAssertEqual(entries[1].smartMatchKind, "hostApp")
+        XCTAssertEqual(entries[1].chosenRow, 0)
+    }
+
+    @MainActor
+    func testReevaluateAfterSettingsPreservesSourceAppAndCLIExplainRouteFlag() throws {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let (seenDir, seenStore) = try makeIsolatedSeenStore(defaults: defaults, knownDomains: ["split.example"])
+        defer { try? FileManager.default.removeItem(at: seenDir) }
+
+        let ruleStore = RoutingRuleStore(defaults: defaults)
+        let guardSettings = PhishingGuardSettings(defaults: defaults)
+        let historySettings = HistorySettings(defaults: defaults)
+        let smartPicks = SmartPicksStore(defaults: defaults, guardSettings: guardSettings, historySettings: historySettings)
+
+        let edge = BrowserProfile(browser: .edge, directory: "Default", name: "Personal")
+        let joe = BrowserProfile(browser: .chrome, directory: "Default", name: "JOE")
+        let profiles = [edge, joe]
+        let claude = SourceApp(name: "Claude", bundleIdentifier: "com.anthropic.claudefordesktop", bundleURL: nil, resolution: .eventSender)
+        let t3 = SourceApp(name: "T3 Code", bundleIdentifier: "com.t3.code", bundleURL: nil, resolution: .eventSender)
+        let target = URL(string: "https://split.example/")!
+
+        // Give Edge 3 picks from T3 (> JOE's 2 picks from Claude) so plain host: favors Edge;
+        // only sender-resolved Claude host+app puts JOE first.
+        smartPicks.recordPick(for: target, profileID: edge.id, sourceApp: t3)
+        smartPicks.recordPick(for: target, profileID: edge.id, sourceApp: t3)
+        smartPicks.recordPick(for: target, profileID: edge.id, sourceApp: t3)
+        smartPicks.recordPick(for: target, profileID: joe.id, sourceApp: claude)
+        smartPicks.recordPick(for: target, profileID: joe.id, sourceApp: claude)
+
+        let resolver = SourceAppResolver(
+            currentPID: 1,
+            currentBundleIdentifier: "dk.lvc.browserchooser",
+            appForPID: { $0 == 77 ? RunningAppInfo(pid: 77, name: "Claude", bundleIdentifier: "com.anthropic.claudefordesktop", bundleURL: nil) : nil },
+            frontmostApp: { nil }
+        )
+        let app = AppDelegate(
+            ruleStore: ruleStore,
+            guardSettings: guardSettings,
+            seenDomainStore: seenStore,
+            historySettings: historySettings,
+            smartPicksStore: smartPicks,
+            profileProvider: { (profiles, []) },
+            browserOpener: { _, _, completion in completion(.success(())) },
+            sourceAppResolver: resolver
+        )
+        var token = audit_token_t()
+        token.val.5 = UInt32(bitPattern: 77)
+        let tokenData = withUnsafeBytes(of: &token) { Data($0) }
+        let event = NSAppleEventDescriptor.appleEvent(
+            withEventClass: AEEventClass(kInternetEventClass),
+            eventID: AEEventID(kAEGetURL),
+            targetDescriptor: nil,
+            returnID: AEReturnID(kAutoGenerateReturnID),
+            transactionID: AETransactionID(kAnyTransactionID)
+        )
+        event.setParam(NSAppleEventDescriptor(string: target.absoluteString), forKeyword: AEKeyword(keyDirectObject))
+        event.setAttribute(NSAppleEventDescriptor(descriptorType: DescType(typeAuditToken), data: tokenData)!, forKeyword: AEKeyword(keyAddressAttr))
+
+        app.handleGetURLEvent(event, withReplyEvent: NSAppleEventDescriptor.null())
+        app.reevaluateActiveChooserAfterSettings()
+        let chooser = try XCTUnwrap(app.chooserController)
+        let view = try XCTUnwrap(chooser.window?.contentViewController as? ChooserView)
+        let rows = try XCTUnwrap((allSubviews(of: view.view).compactMap { $0 as? NSScrollView }.first?.documentView as? NSStackView)?.arrangedSubviews.compactMap { $0 as? NSButton })
+        let firstProfile = allSubviews(of: rows[0]).compactMap { $0 as? NSTextField }.first { $0.identifier?.rawValue == "profile" }?.stringValue
+        XCTAssertEqual(firstProfile, "JOE", "Settings reevaluation must preserve sender-resolved sourceApp for host+app ranking")
+        chooser.dismiss()
+
+        // CLI --explain-route parser handles --source-app-bundle cleanly, rejects flags/bad values, and rejects conflicting commands.
+        let parsedCLI = CLIHandler.parseExplainRouteArgs([target.absoluteString, "--source-app-bundle", "COM.Anthropic.ClaudeForDesktop"])
+        XCTAssertEqual(parsedCLI?.rawURL, target.absoluteString)
+        XCTAssertEqual(parsedCLI?.sourceAppBundle, "com.anthropic.claudefordesktop")
+        XCTAssertNil(CLIHandler.parseExplainRouteArgs([target.absoluteString, "--source-app-bundle", "--unknown"]))
+        XCTAssertNil(CLIHandler.parseExplainRouteArgs([target.absoluteString, "--source-app-bundle"]))
+
+        let exitConflict = CLIHandler.runIfCLI(
+            arguments: ["BrowserChooser", "--explain-route", target.absoluteString, "--add-rule", "evil.example", "--profile", "safari:safari"],
+            ruleStore: ruleStore,
+            guardSettings: guardSettings,
+            seenDomainStore: seenStore,
+            smartPicksStore: smartPicks,
+            profileCache: ProfileCache(),
+            timer: .disabled
+        )
+        XCTAssertEqual(exitConflict, 2)
+
+        // CLI --explain-route supports --source-app-bundle and rejects invalid bundle IDs.
+        let plan = RoutePlanner.evaluate(
+            for: target,
+            profiles: profiles,
+            ruleStore: ruleStore,
+            guardSettings: guardSettings,
+            seenDomainStore: seenStore,
+            phishingGuard: .shared,
+            smartPicksStore: smartPicks,
+            sourceApp: claude
+        )
+        XCTAssertEqual(plan.smartMatchKind, .hostApp)
+        XCTAssertEqual(CLIHandler.explainRouteSummary(for: plan), "split.example → chooser (smart/host+app: chrome:Default [usual], edge:Default [used])")
+
+        let exitOK = CLIHandler.runIfCLI(
+            arguments: ["BrowserChooser", "--explain-route", target.absoluteString, "--source-app-bundle", "com.anthropic.claudefordesktop"],
+            ruleStore: ruleStore,
+            guardSettings: guardSettings,
+            seenDomainStore: seenStore,
+            smartPicksStore: smartPicks,
+            profileCache: ProfileCache(),
+            timer: .disabled
+        )
+        XCTAssertEqual(exitOK, 0)
+
+        let exitBad = CLIHandler.runIfCLI(
+            arguments: ["BrowserChooser", "--explain-route", target.absoluteString, "--source-app-bundle", "bad bundle id"],
+            ruleStore: ruleStore,
+            guardSettings: guardSettings,
+            seenDomainStore: seenStore,
+            smartPicksStore: smartPicks,
+            profileCache: ProfileCache(),
+            timer: .disabled
+        )
+        XCTAssertEqual(exitBad, 2)
+    }
+
+    @MainActor
+    func testAppDelegateLaunchRecordsChosenRowAndSenderOnlyBundleID() throws {
+        let rootDir = FileManager.default.temporaryDirectory.appendingPathComponent("launch-hist-\(UUID().uuidString)", isDirectory: true)
+        let historyFile = rootDir.appendingPathComponent("open-history.jsonl")
+        defer { try? FileManager.default.removeItem(at: rootDir) }
+
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let (seenDir, seenStore) = try makeIsolatedSeenStore(defaults: defaults, knownDomains: ["launch.example"])
+        defer { try? FileManager.default.removeItem(at: seenDir) }
+
+        let ruleStore = RoutingRuleStore(defaults: defaults)
+        let guardSettings = PhishingGuardSettings(defaults: defaults)
+        let historySettings = HistorySettings(defaults: defaults)
+        historySettings.historyLogEnabled = true
+        let smartPicks = SmartPicksStore(defaults: defaults, guardSettings: guardSettings, historySettings: historySettings)
+        let linkHistory = LinkHistoryStore(fileURL: historyFile, settings: historySettings)
+
+        let edge = BrowserProfile(browser: .edge, directory: "Default", name: "Personal")
+        let joe = BrowserProfile(browser: .chrome, directory: "Default", name: "JOE")
+        let profiles = [edge, joe]
+        let claude = SourceApp(name: "Claude", bundleIdentifier: "com.anthropic.claudefordesktop", bundleURL: nil, resolution: .eventSender)
+        let target = URL(string: "https://launch.example/")!
+
+        smartPicks.recordPick(for: target, profileID: joe.id, sourceApp: claude)
+        smartPicks.recordPick(for: target, profileID: joe.id, sourceApp: claude)
+
+        // 1. Direct sender PID -> logs bundle ID, sender flag true, chosenRow, smartMatchKind.
+        let senderResolver = SourceAppResolver(
+            currentPID: 1,
+            currentBundleIdentifier: "dk.lvc.browserchooser",
+            appForPID: { $0 == 88 ? RunningAppInfo(pid: 88, name: "Claude", bundleIdentifier: "com.anthropic.claudefordesktop", bundleURL: nil) : nil },
+            frontmostApp: { nil }
+        )
+        let appSender = AppDelegate(
+            ruleStore: ruleStore,
+            guardSettings: guardSettings,
+            seenDomainStore: seenStore,
+            historySettings: historySettings,
+            smartPicksStore: smartPicks,
+            linkHistoryStore: linkHistory,
+            profileProvider: { (profiles, []) },
+            browserOpener: { _, _, completion in completion(.success(())) },
+            sourceAppResolver: senderResolver
+        )
+        var senderToken = audit_token_t()
+        senderToken.val.5 = UInt32(bitPattern: 88)
+        let senderTokenData = withUnsafeBytes(of: &senderToken) { Data($0) }
+        let eventSender = NSAppleEventDescriptor.appleEvent(
+            withEventClass: AEEventClass(kInternetEventClass),
+            eventID: AEEventID(kAEGetURL),
+            targetDescriptor: nil,
+            returnID: AEReturnID(kAutoGenerateReturnID),
+            transactionID: AETransactionID(kAnyTransactionID)
+        )
+        eventSender.setParam(NSAppleEventDescriptor(string: target.absoluteString), forKeyword: AEKeyword(keyDirectObject))
+        eventSender.setAttribute(NSAppleEventDescriptor(descriptorType: DescType(typeAuditToken), data: senderTokenData)!, forKeyword: AEKeyword(keyAddressAttr))
+        appSender.handleGetURLEvent(eventSender, withReplyEvent: NSAppleEventDescriptor.null())
+        let senderChooser = try XCTUnwrap(appSender.chooserController)
+        let senderView = try XCTUnwrap(senderChooser.window?.contentViewController as? ChooserView)
+        senderView.activateRow(at: 1) // Second row (Edge Personal)
+        linkHistory.flushPendingWrites()
+
+        // 2. Frontmost fallback -> logs bundle ID nil and sender flag false.
+        let fallbackResolver = SourceAppResolver(
+            currentPID: 1,
+            currentBundleIdentifier: "dk.lvc.browserchooser",
+            appForPID: { _ in nil },
+            frontmostApp: { RunningAppInfo(pid: 99, name: "Finder", bundleIdentifier: "com.apple.finder", bundleURL: nil) }
+        )
+        let appFallback = AppDelegate(
+            ruleStore: ruleStore,
+            guardSettings: guardSettings,
+            seenDomainStore: seenStore,
+            historySettings: historySettings,
+            smartPicksStore: smartPicks,
+            linkHistoryStore: linkHistory,
+            profileProvider: { (profiles, []) },
+            browserOpener: { _, _, completion in completion(.success(())) },
+            sourceAppResolver: fallbackResolver
+        )
+        let eventFallback = NSAppleEventDescriptor.appleEvent(
+            withEventClass: AEEventClass(kInternetEventClass),
+            eventID: AEEventID(kAEGetURL),
+            targetDescriptor: nil,
+            returnID: AEReturnID(kAutoGenerateReturnID),
+            transactionID: AETransactionID(kAnyTransactionID)
+        )
+        eventFallback.setParam(NSAppleEventDescriptor(string: target.absoluteString), forKeyword: AEKeyword(keyDirectObject))
+        appFallback.handleGetURLEvent(eventFallback, withReplyEvent: NSAppleEventDescriptor.null())
+        let fallbackChooser = try XCTUnwrap(appFallback.chooserController)
+        let fallbackView = try XCTUnwrap(fallbackChooser.window?.contentViewController as? ChooserView)
+        fallbackView.activateRow(at: 0)
+        linkHistory.flushPendingWrites()
+
+        let entries = linkHistory.loadEntries()
+        XCTAssertEqual(entries.count, 2)
+        XCTAssertEqual(entries[0].sourceAppBundleID, "com.anthropic.claudefordesktop")
+        XCTAssertEqual(entries[0].sourceAppResolvedBySender, true)
+        XCTAssertEqual(entries[0].smartMatchKind, "hostApp")
+        XCTAssertEqual(entries[0].chosenRow, 1)
+        XCTAssertEqual(entries[0].chosenProfileID, edge.id)
+
+        XCTAssertNil(entries[1].sourceAppBundleID, "Frontmost fallback must not log bundle ID")
+        XCTAssertEqual(entries[1].sourceAppResolvedBySender, false)
+        XCTAssertEqual(entries[1].chosenRow, 0)
     }
 }

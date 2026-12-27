@@ -4,11 +4,57 @@ import Darwin
 import Foundation
 
 struct SourceApp: Equatable, Sendable {
+    enum Resolution: String, Equatable, Sendable {
+        case eventSender
+        case frontmostFallback
+    }
+
     let name: String
     let bundleIdentifier: String?
     let bundleURL: URL?
+    let resolution: Resolution
 
+    init(
+        name: String,
+        bundleIdentifier: String?,
+        bundleURL: URL?,
+        resolution: Resolution = .eventSender
+    ) {
+        self.name = name
+        self.bundleIdentifier = bundleIdentifier
+        self.bundleURL = bundleURL
+        self.resolution = resolution
+    }
+
+    var isSenderResolved: Bool { resolution == .eventSender }
     var displayLabel: String { "from \(name)" }
+}
+
+enum SourceAppKey {
+    static func canonical(for sourceApp: SourceApp?) -> String? {
+        guard let sourceApp, sourceApp.isSenderResolved else { return nil }
+        return canonicalBundleID(sourceApp.bundleIdentifier)
+    }
+
+    static func rawBundleID(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty, trimmed.count <= 160,
+              !trimmed.hasPrefix("-"),
+              trimmed.contains("."),
+              trimmed.utf8.allSatisfy({ byte in
+                  (byte >= 97 && byte <= 122) || (byte >= 48 && byte <= 57) ||
+                  byte == 46 || byte == 95 || byte == 45
+              }) else {
+            return nil
+        }
+        return trimmed
+    }
+
+    static func canonicalBundleID(_ raw: String?) -> String? {
+        guard let normalized = rawBundleID(raw) else { return nil }
+        return "bundle:\(normalized)"
+    }
 }
 
 struct RunningAppInfo: Equatable, Sendable {
@@ -87,7 +133,7 @@ struct SourceAppResolver {
             }
         }
         if let frontmost = frontmostApp() {
-            return validSourceApp(from: frontmost)
+            return validSourceApp(from: frontmost, resolution: .frontmostFallback)
         }
         return nil
     }
@@ -95,10 +141,10 @@ struct SourceAppResolver {
     @MainActor
     private func resolvedApp(for pid: pid_t) -> SourceApp? {
         guard pid > 0, pid != currentPID, let info = appForPID(pid) else { return nil }
-        return validSourceApp(from: info)
+        return validSourceApp(from: info, resolution: .eventSender)
     }
 
-    private func validSourceApp(from info: RunningAppInfo) -> SourceApp? {
+    private func validSourceApp(from info: RunningAppInfo, resolution: SourceApp.Resolution) -> SourceApp? {
         guard !info.isProhibited, info.pid != currentPID else { return nil }
         if let bundleID = info.bundleIdentifier {
             if let currentBundleIdentifier, bundleID == currentBundleIdentifier { return nil }
@@ -107,7 +153,7 @@ struct SourceAppResolver {
         guard let trimmed = info.name?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
             return nil
         }
-        return SourceApp(name: trimmed, bundleIdentifier: info.bundleIdentifier, bundleURL: info.bundleURL)
+        return SourceApp(name: trimmed, bundleIdentifier: info.bundleIdentifier, bundleURL: info.bundleURL, resolution: resolution)
     }
 
     static func candidatePIDs(from event: NSAppleEventDescriptor) -> [pid_t] {

@@ -7,11 +7,47 @@ struct LinkHistoryEntry: Codable, Equatable, Sendable {
     let host: String
     let accountHint: String?
     let sourceApp: String?
+    let sourceAppBundleID: String?
+    let sourceAppResolvedBySender: Bool?
     let chosenProfileID: String
     let promotedProfileIDs: [String]
     let promotionSource: String?
+    let smartMatchKind: String?
+    let chosenRow: Int?
     let matchedRuleKind: String?
     let guardPaused: Bool
+
+    init(
+        timestamp: TimeInterval,
+        mode: String,
+        host: String,
+        accountHint: String?,
+        sourceApp: String?,
+        sourceAppBundleID: String? = nil,
+        sourceAppResolvedBySender: Bool? = nil,
+        chosenProfileID: String,
+        promotedProfileIDs: [String],
+        promotionSource: String?,
+        smartMatchKind: String? = nil,
+        chosenRow: Int? = nil,
+        matchedRuleKind: String?,
+        guardPaused: Bool
+    ) {
+        self.timestamp = timestamp
+        self.mode = mode
+        self.host = host
+        self.accountHint = accountHint
+        self.sourceApp = sourceApp
+        self.sourceAppBundleID = sourceAppBundleID
+        self.sourceAppResolvedBySender = sourceAppResolvedBySender
+        self.chosenProfileID = chosenProfileID
+        self.promotedProfileIDs = promotedProfileIDs
+        self.promotionSource = promotionSource
+        self.smartMatchKind = smartMatchKind
+        self.chosenRow = chosenRow
+        self.matchedRuleKind = matchedRuleKind
+        self.guardPaused = guardPaused
+    }
 }
 
 final class LinkHistoryStore: @unchecked Sendable {
@@ -52,9 +88,13 @@ final class LinkHistoryStore: @unchecked Sendable {
         url: URL,
         mode: String,
         sourceApp: String?,
+        sourceAppBundleID: String? = nil,
+        sourceAppResolvedBySender: Bool? = nil,
         chosenProfileID: String,
         promotedProfileIDs: [String],
         promotionSource: PromotionSource?,
+        smartMatchKind: SmartPicksStore.SmartMatchKind? = nil,
+        chosenRow: Int? = nil,
         matchedRuleKind: RoutingMatchKind?,
         guardPaused: Bool
     ) {
@@ -70,17 +110,22 @@ final class LinkHistoryStore: @unchecked Sendable {
         }
 
         let cleanSource = Self.sanitizeSourceApp(sourceApp)
+        let cleanBundleID = SourceAppKey.rawBundleID(sourceAppBundleID)
         let cleanPromoted = Array(promotedProfileIDs.filter { BrowserProfile.validID($0) }.prefix(2))
-        let accountHint = scheme == "https" ? URLAccountExtractor.extractAccount(from: url) : nil
+        let accountHint = scheme == "https" ? URLAccountExtractor.extractTrustedAccount(from: url) : nil
         let entry = LinkHistoryEntry(
             timestamp: now().timeIntervalSince1970,
             mode: mode,
             host: host,
             accountHint: accountHint,
             sourceApp: cleanSource,
+            sourceAppBundleID: cleanBundleID,
+            sourceAppResolvedBySender: sourceAppResolvedBySender,
             chosenProfileID: chosenProfileID,
             promotedProfileIDs: cleanPromoted,
             promotionSource: promotionSource?.rawValue,
+            smartMatchKind: smartMatchKind?.rawValue,
+            chosenRow: chosenRow,
             matchedRuleKind: matchedRuleKind?.rawValue,
             guardPaused: guardPaused
         )
@@ -422,7 +467,7 @@ struct LinkHistoryReport: Codable, Equatable, Sendable {
         for entry in eligibleManual {
             let kind: RoutingMatchKind
             let pattern: String
-            if let account = entry.accountHint {
+            if let account = entry.accountHint, URLAccountExtractor.trustedAutoRouteHosts.contains(entry.host) {
                 kind = .urlAccount
                 pattern = account
             } else {

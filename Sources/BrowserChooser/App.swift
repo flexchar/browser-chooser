@@ -72,7 +72,13 @@ enum CLIHandler {
         if !plan.promotedProfiles.isEmpty {
             if plan.promotionSource == .smart {
                 let summary = plan.promotedProfiles.map { "\($0.profileID) [\($0.badge.rawValue)]" }.joined(separator: ", ")
-                return "\(label) → chooser (smart: \(summary))"
+                let labelSuffix: String
+                switch plan.smartMatchKind {
+                case .hostApp: labelSuffix = "smart/host+app"
+                case .account: labelSuffix = "smart/account"
+                case .host, .none: labelSuffix = "smart"
+                }
+                return "\(label) → chooser (\(labelSuffix): \(summary))"
             }
             return "\(label) → chooser (suggested: \(plan.promotedProfiles[0].profileID))"
         }
@@ -91,6 +97,11 @@ enum CLIHandler {
         timer: PerfTimer
     ) -> Int32? {
         let filteredArgs = arguments.filter { $0 != "--timing" }
+        let cliCommands = ["--history-report", "--add-rule", "--explain-route"].filter { filteredArgs.contains($0) }
+        if cliCommands.count > 1 {
+            fputs("Conflicting CLI commands: \(cliCommands.joined(separator: ", "))\n", stderr)
+            return 2
+        }
         if let index = filteredArgs.firstIndex(of: "--history-report") {
             var days = LinkHistoryStore.retentionDays
             var asJSON = false
@@ -168,9 +179,14 @@ enum CLIHandler {
                 return 2
             }
         }
-        if let index = filteredArgs.firstIndex(of: "--explain-route"), filteredArgs.count > index + 1 {
+        if let index = filteredArgs.firstIndex(of: "--explain-route") {
             let tStart = timer.now()
-            guard let url = URLRouter.validatedIncomingURL(from: ["BrowserChooser", filteredArgs[index + 1]]) else {
+            let usage = "Usage: --explain-route <url> [--source-app-bundle <bundle-id>]\n"
+            guard let parsed = parseExplainRouteArgs(Array(filteredArgs.dropFirst(index + 1))) else {
+                fputs(usage, stderr)
+                return 2
+            }
+            guard let url = URLRouter.validatedIncomingURL(from: ["BrowserChooser", parsed.rawURL]) else {
                 fputs("Invalid web URL, mailto link, or local HTML file\n", stderr)
                 return 2
             }
@@ -185,6 +201,9 @@ enum CLIHandler {
                 )
                 return 0
             }
+            let explainSourceApp = parsed.sourceAppBundle.map {
+                SourceApp(name: $0, bundleIdentifier: $0, bundleURL: nil, resolution: .eventSender)
+            }
             let profiles = ProfileCatalog.availableProfiles(using: profileCache).snapshot.profiles
             let tProfiles = timer.now()
             let plan = RoutePlanner.evaluate(
@@ -194,7 +213,8 @@ enum CLIHandler {
                 guardSettings: guardSettings,
                 seenDomainStore: seenDomainStore,
                 phishingGuard: phishingGuard,
-                smartPicksStore: smartPicksStore
+                smartPicksStore: smartPicksStore,
+                sourceApp: explainSourceApp
             )
             let tRules = timer.now()
             print(explainRouteSummary(for: plan))
@@ -208,6 +228,31 @@ enum CLIHandler {
             return 0
         }
         return nil
+    }
+
+    static func parseExplainRouteArgs(_ args: [String]) -> (rawURL: String, sourceAppBundle: String?)? {
+        var rawURLArg: String?
+        var sourceAppBundle: String?
+        var argIndex = 0
+        while argIndex < args.count {
+            let arg = args[argIndex]
+            if arg == "--source-app-bundle" {
+                guard sourceAppBundle == nil,
+                      argIndex + 1 < args.count,
+                      let normalized = SourceAppKey.rawBundleID(args[argIndex + 1]) else {
+                    return nil
+                }
+                sourceAppBundle = normalized
+                argIndex += 2
+            } else if rawURLArg == nil {
+                rawURLArg = arg
+                argIndex += 1
+            } else {
+                return nil
+            }
+        }
+        guard let rawURLArg else { return nil }
+        return (rawURLArg, sourceAppBundle)
     }
 }
 
@@ -277,6 +322,7 @@ struct RoutePlan {
     let pausedByGuard: Bool
     let promotedProfiles: [PromotedProfile]
     let promotionSource: PromotionSource?
+    let smartMatchKind: SmartPicksStore.SmartMatchKind?
     let isNotionPage: Bool
     let rulesMs: Double
     let guardMs: Double
@@ -293,6 +339,7 @@ enum RoutePlanner {
         seenDomainStore: SeenDomainStore?,
         phishingGuard: PhishingGuard,
         smartPicksStore: SmartPicksStore,
+        sourceApp: SourceApp?,
         timer: PerfTimer = .disabled
     ) -> RoutePlan {
         let tRulesStart = timer.now()
@@ -309,6 +356,7 @@ enum RoutePlanner {
                 pausedByGuard: false,
                 promotedProfiles: [],
                 promotionSource: nil,
+                smartMatchKind: nil,
                 isNotionPage: false,
                 rulesMs: PerfTimer.ms(from: tRulesStart, to: tEnd),
                 guardMs: 0
@@ -338,6 +386,7 @@ enum RoutePlanner {
                 pausedByGuard: false,
                 promotedProfiles: [],
                 promotionSource: nil,
+                smartMatchKind: nil,
                 isNotionPage: false,
                 rulesMs: PerfTimer.ms(from: tRulesStart, to: tRulesLoaded),
                 guardMs: guardMs
@@ -346,6 +395,7 @@ enum RoutePlanner {
 
         let isNotionPage = DestinationPresentation.isNotionPage(destination.url)
         let matchedRule = RuleRouting.matchingRule(for: destination.url, in: rules)
+        let allowAccountKey = !assessment.hasFirstVisit && URLAccountExtractor.isTrustedAutoRouteHost(destination.url)
         let tRouteEnd = timer.now()
         let rulesMs = PerfTimer.ms(from: tRulesStart, to: tRulesLoaded) + PerfTimer.ms(from: tGuardEnd, to: tRouteEnd)
 
@@ -361,6 +411,7 @@ enum RoutePlanner {
                 pausedByGuard: false,
                 promotedProfiles: [],
                 promotionSource: nil,
+                smartMatchKind: nil,
                 isNotionPage: true,
                 rulesMs: rulesMs,
                 guardMs: guardMs
@@ -392,6 +443,7 @@ enum RoutePlanner {
                 pausedByGuard: paused,
                 promotedProfiles: [],
                 promotionSource: nil,
+                smartMatchKind: nil,
                 isNotionPage: false,
                 rulesMs: rulesMs,
                 guardMs: guardMs
@@ -400,16 +452,18 @@ enum RoutePlanner {
 
         var promotedProfiles: [PromotedProfile] = []
         var promotionSource: PromotionSource? = nil
+        var smartMatchKind: SmartPicksStore.SmartMatchKind? = nil
         if assessment.level <= .info {
-            let allowAccountKey = !assessment.hasFirstVisit && URLAccountExtractor.isTrustedAutoRouteHost(destination.url)
-            let smart = smartPicksStore.promotedProfiles(
+            let smart = smartPicksStore.promotedResult(
                 for: destination.url,
                 profiles: profiles,
+                sourceApp: sourceApp,
                 allowAccountKey: allowAccountKey
             )
-            if !smart.isEmpty {
-                promotedProfiles = smart
+            if !smart.profiles.isEmpty {
+                promotedProfiles = smart.profiles
                 promotionSource = .smart
+                smartMatchKind = smart.matchKind
             } else if let hint = ProfileHints.suggestedProfileID(for: url, profiles: profiles, resolvedDestination: destination) {
                 promotedProfiles = [PromotedProfile(profileID: hint, badge: .suggested)]
                 promotionSource = .hint
@@ -430,6 +484,7 @@ enum RoutePlanner {
             pausedByGuard: false,
             promotedProfiles: promotedProfiles,
             promotionSource: promotionSource,
+            smartMatchKind: smartMatchKind,
             isNotionPage: false,
             rulesMs: rulesMs,
             guardMs: guardMs
@@ -447,7 +502,7 @@ enum RoutePlanner {
         }
         if matchedRuleKind == .urlAccount {
             guard let destURL = destination?.url,
-                  URLAccountExtractor.isTrustedAutoRouteHost(destURL),
+                  URLAccountExtractor.extractTrustedAccount(from: destURL) != nil,
                   !assessment.hasFirstVisit else {
                 return true
             }
@@ -707,6 +762,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             seenDomainStore: seenDomainStore,
             phishingGuard: phishingGuard,
             smartPicksStore: smartPicksStore,
+            sourceApp: sourceApp,
             timer: timer
         )
         let tGuard = timer.now()
@@ -745,9 +801,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                             url: resolved.url,
                             mode: "auto",
                             sourceApp: sourceApp?.name,
+                            sourceAppBundleID: sourceApp?.isSenderResolved == true ? sourceApp?.bundleIdentifier : nil,
+                            sourceAppResolvedBySender: sourceApp?.isSenderResolved,
                             chosenProfileID: profile.id,
                             promotedProfileIDs: [],
                             promotionSource: nil,
+                            smartMatchKind: nil,
+                            chosenRow: nil,
                             matchedRuleKind: plan.matchedRule?.kind,
                             guardPaused: false
                         )
@@ -770,6 +830,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                             pausedByGuard: plan.pausedByGuard,
                             promotedProfiles: [],
                             promotionSource: nil,
+                            smartMatchKind: nil,
                             isNotionPage: plan.isNotionPage,
                             rulesMs: plan.rulesMs,
                             guardMs: plan.guardMs
@@ -1050,6 +1111,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let onChoose = makeChooseHandler(
             url: url,
             plan: plan,
+            displayedDestinations: destinations,
             displayedPromotions: effectivePromotions,
             sourceApp: sourceApp,
             isFailedAutoRoute: isFailedAutoRoute
@@ -1139,6 +1201,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func makeChooseHandler(
         url: URL,
         plan: RoutePlan,
+        displayedDestinations: [ChooserDestination],
         displayedPromotions: [PromotedProfile],
         sourceApp: SourceApp?,
         isFailedAutoRoute: Bool
@@ -1149,6 +1212,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 in: dest,
                 from: controller,
                 plan: plan,
+                displayedDestinations: displayedDestinations,
                 displayedPromotions: displayedPromotions,
                 sourceApp: sourceApp,
                 isFailedAutoRoute: isFailedAutoRoute
@@ -1161,6 +1225,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         in destination: ChooserDestination,
         from controller: ChooserWindowController,
         plan: RoutePlan,
+        displayedDestinations: [ChooserDestination],
         displayedPromotions: [PromotedProfile],
         sourceApp: SourceApp?,
         isFailedAutoRoute: Bool
@@ -1191,25 +1256,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                    MailtoLink.parse(url) == nil,
                    let resolved = plan.destination {
                     let effectiveAssessment = controller.currentGuardAssessment
+                    let recordAllowAccountKey = !effectiveAssessment.hasFirstVisit && URLAccountExtractor.isTrustedAutoRouteHost(resolved.url)
                     if case .browser(let profile) = destination,
                        !plan.isNotionPage,
                        plan.matchedRule == nil,
                        !isFailedAutoRoute,
                        effectiveAssessment.level <= .info {
-                        self.smartPicksStore.recordPick(for: resolved.url, profileID: profile.id)
+                        self.smartPicksStore.recordPick(
+                            for: resolved.url,
+                            profileID: profile.id,
+                            sourceApp: sourceApp,
+                            allowAccountKey: recordAllowAccountKey
+                        )
                     }
                     let chosenID: String = switch destination {
                     case .notion: "notion"
                     case .browser(let profile): profile.id
                     }
+                    let chosenRow = displayedDestinations.firstIndex(of: destination)
+                    let displayedMatchKind = displayedPromotions.isEmpty ? nil : plan.smartMatchKind
                     let guardPaused = isFailedAutoRoute || plan.pausedByGuard || (plan.matchedRule != nil && plan.autoRouteProfile == nil) || effectiveAssessment.level >= .warn || plan.isNotionPage
                     self.linkHistoryStore.recordOpen(
                         url: resolved.url,
                         mode: "chooser",
                         sourceApp: sourceApp?.name,
+                        sourceAppBundleID: sourceApp?.isSenderResolved == true ? sourceApp?.bundleIdentifier : nil,
+                        sourceAppResolvedBySender: sourceApp?.isSenderResolved,
                         chosenProfileID: chosenID,
                         promotedProfileIDs: displayedPromotions.map(\.profileID),
                         promotionSource: plan.promotionSource,
+                        smartMatchKind: displayedMatchKind,
+                        chosenRow: chosenRow,
                         matchedRuleKind: plan.matchedRule?.kind,
                         guardPaused: guardPaused
                     )
@@ -1262,7 +1339,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 guardSettings: guardSettings,
                 seenDomainStore: seenDomainStore,
                 phishingGuard: phishingGuard,
-                smartPicksStore: smartPicksStore
+                smartPicksStore: smartPicksStore,
+                sourceApp: ctx.sourceApp
             )
             let promotionsForDisplay: [PromotedProfile] = (plan.guardAssessment.level == .danger || ctx.isFailedAutoRoute)
                 ? []
@@ -1281,6 +1359,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let onChoose = makeChooseHandler(
                 url: ctx.url,
                 plan: plan,
+                displayedDestinations: destinations,
                 displayedPromotions: effectivePromotions,
                 sourceApp: ctx.sourceApp,
                 isFailedAutoRoute: ctx.isFailedAutoRoute
@@ -1393,6 +1472,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     pausedByGuard: failure.plan.pausedByGuard,
                     promotedProfiles: [],
                     promotionSource: nil,
+                    smartMatchKind: nil,
                     isNotionPage: failure.plan.isNotionPage,
                     rulesMs: failure.plan.rulesMs,
                     guardMs: failure.plan.guardMs
